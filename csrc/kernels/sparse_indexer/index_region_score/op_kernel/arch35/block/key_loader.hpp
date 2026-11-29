@@ -286,7 +286,7 @@ __aicore__ __attribute__((noinline)) inline uint32_t CopyStridedPagedKeyMacro(
     const PagedTilingData &tiling, LocalTensor<QkInputType> destination,
     GlobalTensor<QkInputType> source, GlobalTensor<int32_t> table,
     uint32_t request, uint32_t kStart, uint32_t kCount, uint32_t alignedRows,
-    uint32_t slotBytes, bool sourceBounds, bool copyToL1)
+    uint32_t slotBytes, bool sourceBounds)
 {
     const uint32_t rowsPerPage = tiling.summariesPerPage;
     const uint32_t firstPage = kStart / rowsPerPage;
@@ -321,10 +321,6 @@ __aicore__ __attribute__((noinline)) inline uint32_t CopyStridedPagedKeyMacro(
                 affine = affine && delta == pageDelta;
             }
         }
-    }
-    if (!copyToL1) {
-        // The adapters only use the returned value as a nonempty-work indication.
-        return pageCount;
     }
     if (!allValid) {
         InitConstValueParams<uint16_t> clear(1U, static_cast<uint16_t>(slotBytes / 32U), 0U, 0U);
@@ -407,6 +403,23 @@ __aicore__ __attribute__((noinline)) inline uint32_t CopyStridedPagedKeyMacro(
     return copies;
 }
 
+struct alignas(32) PageDmaMessage {
+    uint64_t packed[32][2];
+    uint32_t count;
+    uint32_t padding[7];
+};
+static_assert(sizeof(PageDmaMessage) == 544U);
+constexpr uint32_t kPageDmaDepth = 4U;
+static_assert(kPageDmaDepth * sizeof(PageDmaMessage) <= 3U * 1024U);
+constexpr uint16_t kPageDmaReady = 6U;
+constexpr uint16_t kPageDmaConsumed = 7U;
+constexpr uint32_t kPageDmaPeerOffset = 16U;
+constexpr uint64_t kPageDmaOffsetMask = (uint64_t{1} << 40U) - 1U;
+__aicore__ inline __ssbuf__ PageDmaMessage *PageDmaRing()
+{
+    return reinterpret_cast<__ssbuf__ PageDmaMessage *>(AscendC::GetSsbufBaseAddr());
+}
+
 template <bool PARTIAL_PAGES, bool PAIR_PAGES = false, bool STRIDED = false>
 class ScalarPagedKeyResidentBringup final : public KeyResidentAdapterBase {
 public:
@@ -438,7 +451,7 @@ public:
     // 此接口将分页 K 宏转换为 Key 常驻 L1 操作数，Cube 路径需等待就绪并在消费后释放槽位。
     __aicore__ inline uint32_t PrepareKeyMacroToL1(uint32_t request, uint32_t kStart,
                                                    uint32_t kCount, uint32_t slot,
-                                                   uint32_t kRowsAlign)
+                                                   uint32_t kRowsAlign, uint32_t *pageDmaSequence = nullptr)
     {
         if (request >= tiling_.numRequests || kCount == 0U || kCount > kPagedKeyMacro ||
             kStart >= tiling_.seqK || kCount > tiling_.seqK - kStart ||
@@ -450,8 +463,15 @@ public:
             return 0U;
         }
         WaitFlag<HardEvent::MTE1_MTE2>(keyFree_[slot]);
-        const uint32_t runCount = ScanOneMacroPageRuns(request, kStart, kCount, slot,
-                                                        kRowsAlign, true);
+        uint32_t runCount = 0U;
+        if constexpr (PAIR_PAGES && sizeof(QkInputType) == 1U) {
+            if (pageDmaSequence != nullptr) {
+                runCount = CopyPageDmaMessage(slot, *pageDmaSequence);
+            }
+        }
+        if (runCount == 0U) {
+            runCount = ScanOneMacroPageRuns(request, kStart, kCount, slot, kRowsAlign);
+        }
         if (runCount == 0U) {
             // Host Tiling 保证此错误不可达；仍填零 K 宏以免 AIC/AIV 遍历失步并在 C_READY 死锁。
             ZeroKeyL1Slot(slot);
@@ -470,6 +490,29 @@ public:
     }
 
 private:
+    __aicore__ inline uint32_t CopyPageDmaMessage(uint32_t slot, uint32_t &sequence)
+    {
+        AscendC::CrossCoreWaitFlag<4, PIPE_S>(kPageDmaReady + kPageDmaPeerOffset);
+        const auto *msg = PageDmaRing() + sequence++ % kPageDmaDepth;
+        const uint32_t count = msg->count;
+        Nd2NzParams copy;
+        copy.nValue = 16U;
+        copy.dValue = 256U;
+        copy.srcDValue = 256U;
+        copy.dstNzC0Stride = 512U;
+        copy.dstNzNStride = 1U;
+        copy.dstNzMatrixStride = 16U * kPagedInputC0;
+        for (uint32_t i = 0U; i < count; ++i) {
+            const uint64_t header = msg->packed[i][0];
+            copy.ndNum = 1U + static_cast<uint32_t>((header >> 45U) & 1U);
+            copy.srcNdMatrixStride = msg->packed[i][1];
+            const uint32_t row = static_cast<uint32_t>((header >> 40U) & 31U) * 16U;
+            DataCopy(kL1_[slot][row * kPagedInputC0], pagedKeySummaryGm_[header & kPageDmaOffsetMask], copy);
+        }
+        AscendC::CrossCoreSetFlag<4, PIPE_S>(kPageDmaConsumed + kPageDmaPeerOffset);
+        return count;
+    }
+
     __aicore__ inline void InitPageLayout()
     {
         pagesContiguous_ = tiling_.cacheStridePage ==
@@ -519,24 +562,24 @@ private:
 
     __aicore__ inline uint32_t ScanOneMacroPageRuns(uint32_t request, uint32_t kStart,
                                                      uint32_t kCount, uint32_t slot,
-                                                     uint32_t kRowsAlign, bool copyToL1)
+                                                     uint32_t kRowsAlign)
     {
         if constexpr (STRIDED) {
             return CopyStridedPagedKeyMacro(tiling_, kL1_[slot], pagedKeySummaryGm_,
                 blockTableGm_, request, kStart, kCount, kRowsAlign, kPagedKeyL1Bytes,
-                affineSourceBounds_, copyToL1);
+                affineSourceBounds_);
         }
         // Use the whole-page scanner when macro boundaries are page-aligned.
         if constexpr (!PARTIAL_PAGES) {
-            return ScanAlignedMacroPageRuns(request, kStart, kCount, slot, kRowsAlign, copyToL1);
+            return ScanAlignedMacroPageRuns(request, kStart, kCount, slot, kRowsAlign);
         } else {
-            return ScanPartialMacroPageRuns(request, kStart, kCount, slot, kRowsAlign, copyToL1);
+            return ScanPartialMacroPageRuns(request, kStart, kCount, slot, kRowsAlign);
         }
     }
 
     __aicore__ inline uint32_t ScanAlignedMacroPageRuns(uint32_t request, uint32_t kStart,
                                                      uint32_t kCount, uint32_t slot,
-                                                     uint32_t kRowsAlign, bool copyToL1)
+                                                     uint32_t kRowsAlign)
     {
         const uint32_t firstPage = kStart / tiling_.summariesPerPage;
         const uint32_t pageCount = (kCount + tiling_.summariesPerPage - 1U) /
@@ -593,7 +636,7 @@ private:
         // Skip clear only when legal full pages overwrite every allocated slot byte.
         // D128 in a D256-sized slot deliberately keeps the conservative clear.
         const bool fullOverwrite = allPagesValid && fullSlotCoverage;
-        if (copyToL1 && !fullOverwrite) {
+        if (!fullOverwrite) {
             ZeroKeyL1Slot(slot);
         }
         if constexpr (sizeof(QkInputType) == 2U || sizeof(QkInputType) == 1U) {
@@ -601,7 +644,7 @@ private:
                 // Preserve every original per-page NZ address in one positive-affine multi-ND copy.
                 // Contiguous delta-one pages keep merged loading; strided delta-one pages use multi-ND.
                 // Tail, partial, invalid and non-affine macros retain the original loader.
-                if (copyToL1 && fullOverwrite && affineRun &&
+                if (fullOverwrite && affineRun &&
                     (pageDelta > 1 || (pageDelta == 1 && !pagesContiguous_)) &&
                     affineSourceBounds_ && static_cast<uint64_t>(pageDelta) < affineMaxPageDelta_) {
                     const uint64_t sourceOffset =
@@ -617,7 +660,7 @@ private:
         }
         if constexpr (PAIR_PAGES && sizeof(QkInputType) == 1U) {
             // Constant non-positive strides cannot form a forward pair.
-            if (copyToL1 && fullOverwrite && !hasAdjacentRun && affineSourceBounds_ && !affineRun) {
+            if (fullOverwrite && !hasAdjacentRun && affineSourceBounds_ && !affineRun) {
                 const uint32_t destinationPageStride = tiling_.summariesPerPage * kPagedInputC0;
                 uint32_t copies = 0U;
                 for (uint32_t i = 0U; i < pageCount;) {
@@ -643,7 +686,7 @@ private:
                 return copies;
             }
         }
-        if (copyToL1 && fullOverwrite && !hasAdjacentRun) {
+        if (fullOverwrite && !hasAdjacentRun) {
             Nd2NzParams nd2nz;
             nd2nz.ndNum = 1U;
             nd2nz.nValue = tiling_.summariesPerPage;
@@ -703,7 +746,7 @@ private:
                     ++length;
                 }
             }
-            if (copyToL1 && !zeroFill) {
+            if (!zeroFill) {
                 const uint32_t logicalRow = localPage * tiling_.summariesPerPage;
                 const uint32_t rowsRemaining = kCount - logicalRow;
                 const uint32_t runRows = MinValue(length * tiling_.summariesPerPage,
@@ -718,7 +761,7 @@ private:
 
     __aicore__ inline uint32_t ScanPartialMacroPageRuns(uint32_t request, uint32_t kStart,
                                                      uint32_t kCount, uint32_t slot,
-                                                     uint32_t kRowsAlign, bool copyToL1)
+                                                     uint32_t kRowsAlign)
     {
         const uint32_t firstPage = kStart / tiling_.summariesPerPage;
         const uint32_t firstOffset = kStart % tiling_.summariesPerPage;
@@ -728,10 +771,8 @@ private:
             firstPage > tiling_.pageCols || pageCount > tiling_.pageCols - firstPage) {
             return 0U;
         }
-        if (copyToL1) {
-            // 初始化后无效页和未用 K 尾部保持为零，有效物理页段再按需覆盖。
-            ZeroKeyL1Slot(slot);
-        }
+        // 初始化后无效页和未用 K 尾部保持为零，有效物理页段再按需覆盖。
+        ZeroKeyL1Slot(slot);
 
         uint32_t runCount = 0U;
         const uint64_t tableBase = static_cast<uint64_t>(request) *
@@ -753,7 +794,7 @@ private:
                     ++length;
                 }
             }
-            if (copyToL1 && !zeroFill) {
+            if (!zeroFill) {
                 const uint32_t pageRow = localPage * tiling_.summariesPerPage;
                 const uint32_t logicalRow = pageRow > firstOffset ? pageRow - firstOffset : 0U;
                 const uint32_t sourceInPageRow = localPage == 0U ? firstOffset : 0U;
@@ -850,7 +891,7 @@ public:
         }
         WaitFlag<HardEvent::MTE1_MTE2>(keyFree_[slot]);
         const uint32_t runCount = ScanOneMacroPageRuns(request, kStart, kCount, slot,
-                                                        kRowsAlign, true);
+                                                        kRowsAlign);
         if (runCount == 0U) {
             // Host Tiling 保证此错误不可达；仍填零 K 宏以免 AIC/AIV 遍历失步并在 C_READY 死锁。
             ZeroKeyL1Slot(slot);
@@ -946,24 +987,24 @@ private:
 
     __aicore__ inline uint32_t ScanOneMacroPageRuns(uint32_t request, uint32_t kStart,
                                                      uint32_t kCount, uint32_t slot,
-                                                     uint32_t kRowsAlign, bool copyToL1)
+                                                     uint32_t kRowsAlign)
     {
         if constexpr (STRIDED) {
             return CopyStridedPagedKeyMacro(tiling_, kL1_[slot], pagedKeySummaryGm_,
                 blockTableGm_, request, kStart, kCount, kRowsAlign, kD128KeyL1Bytes,
-                affineSourceBounds_, copyToL1);
+                affineSourceBounds_);
         }
         // Use the whole-page scanner when macro boundaries are page-aligned.
         if constexpr (!PARTIAL_PAGES) {
-            return ScanAlignedMacroPageRuns(request, kStart, kCount, slot, kRowsAlign, copyToL1);
+            return ScanAlignedMacroPageRuns(request, kStart, kCount, slot, kRowsAlign);
         } else {
-            return ScanPartialMacroPageRuns(request, kStart, kCount, slot, kRowsAlign, copyToL1);
+            return ScanPartialMacroPageRuns(request, kStart, kCount, slot, kRowsAlign);
         }
     }
 
     __aicore__ inline uint32_t ScanAlignedMacroPageRuns(uint32_t request, uint32_t kStart,
                                                      uint32_t kCount, uint32_t slot,
-                                                     uint32_t kRowsAlign, bool copyToL1)
+                                                     uint32_t kRowsAlign)
     {
         const uint32_t firstPage = kStart / tiling_.summariesPerPage;
         const uint32_t pageCount = (kCount + tiling_.summariesPerPage - 1U) /
@@ -1012,11 +1053,11 @@ private:
         // Skip clear only when legal full pages overwrite every allocated slot byte.
         // D128 full pages cover the complete dimension-specific 64 KiB slot.
         const bool fullOverwrite = allPagesValid && fullSlotCoverage;
-        if (copyToL1 && !fullOverwrite) {
+        if (!fullOverwrite) {
             ZeroKeyL1Slot(slot);
         }
         // Contiguous delta-one pages retain the original merged loader.
-        if (copyToL1 && fullOverwrite && positiveAffine &&
+        if (fullOverwrite && positiveAffine &&
             (pageDelta > 1 || (pageDelta == 1 && !pagesContiguous_)) &&
             affineSourceBounds_ && static_cast<uint64_t>(pageDelta) < affineMaxPageDelta_) {
             const uint64_t sourceOffset =
@@ -1028,7 +1069,7 @@ private:
                 tiling_.summariesPerPage * kPagedInputC0);
             return 1U;
         }
-        if (copyToL1 && fullOverwrite && !hasAdjacentRun) {
+        if (fullOverwrite && !hasAdjacentRun) {
             Nd2NzParams nd2nz;
             nd2nz.ndNum = 1U;
             nd2nz.nValue = tiling_.summariesPerPage;
@@ -1088,7 +1129,7 @@ private:
                     ++length;
                 }
             }
-            if (copyToL1 && !zeroFill) {
+            if (!zeroFill) {
                 const uint32_t logicalRow = localPage * tiling_.summariesPerPage;
                 const uint32_t rowsRemaining = kCount - logicalRow;
                 const uint32_t runRows = MinValue(length * tiling_.summariesPerPage,
@@ -1103,7 +1144,7 @@ private:
 
     __aicore__ inline uint32_t ScanPartialMacroPageRuns(uint32_t request, uint32_t kStart,
                                                      uint32_t kCount, uint32_t slot,
-                                                     uint32_t kRowsAlign, bool copyToL1)
+                                                     uint32_t kRowsAlign)
     {
         const uint32_t firstPage = kStart / tiling_.summariesPerPage;
         const uint32_t firstOffset = kStart % tiling_.summariesPerPage;
@@ -1113,10 +1154,8 @@ private:
             firstPage > tiling_.pageCols || pageCount > tiling_.pageCols - firstPage) {
             return 0U;
         }
-        if (copyToL1) {
-            // 初始化后无效页和未用 K 尾部保持为零，有效物理页段再按需覆盖。
-            ZeroKeyL1Slot(slot);
-        }
+        // 初始化后无效页和未用 K 尾部保持为零，有效物理页段再按需覆盖。
+        ZeroKeyL1Slot(slot);
 
         uint32_t runCount = 0U;
         const uint64_t tableBase = static_cast<uint64_t>(request) *
@@ -1138,7 +1177,7 @@ private:
                     ++length;
                 }
             }
-            if (copyToL1 && !zeroFill) {
+            if (!zeroFill) {
                 const uint32_t pageRow = localPage * tiling_.summariesPerPage;
                 const uint32_t logicalRow = pageRow > firstOffset ? pageRow - firstOffset : 0U;
                 const uint32_t sourceInPageRow = localPage == 0U ? firstOffset : 0U;

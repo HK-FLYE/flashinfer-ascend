@@ -1,5 +1,5 @@
-#ifndef IRS_EXPERIMENT_RESIDENT_SCORE_HPP
-#define IRS_EXPERIMENT_RESIDENT_SCORE_HPP
+#ifndef FLASHINFER_IRS_QUERY_RESIDENT_SCORE_HPP
+#define FLASHINFER_IRS_QUERY_RESIDENT_SCORE_HPP
 
 #include "block/block_schedule.hpp"
 #include "catlass/gemm/tile/tile_mmad.hpp"
@@ -21,6 +21,10 @@ constexpr uint32_t kWeightRows = kPlanBandMax / 2U;
 constexpr uint32_t kL0Rows = PAGED_M_MAX;
 constexpr uint32_t kColumns = PAGED_NR;
 constexpr uint32_t kMacroColumns = 512U;
+constexpr uint32_t kDecodeRows = 4U;
+constexpr int64_t kDecodeHistory = 131072;
+constexpr uint32_t kDecodeRegionSize = 8U;
+constexpr uint32_t kDecodeColumns = static_cast<uint32_t>(kDecodeHistory) / kDecodeRegionSize;
 constexpr uint32_t kDimension = PAGED_D;
 constexpr uint32_t kSlots = PAGED_PIPE_SLOTS;
 constexpr uint32_t kWeightPitch = PAGED_H4_WEIGHT_ROW_STRIDE;
@@ -50,6 +54,8 @@ struct Tasks {
         uint64_t prefix;
         uint64_t first;
         uint64_t end;
+        uint32_t uniformMacros = 0U;
+        int64_t uniformPosition = 0;
     };
 
     __aicore__ static inline uint32_t Visible(const PagedTilingData &t, int64_t position)
@@ -106,6 +112,29 @@ struct Tasks {
     {
         State state{&t, reinterpret_cast<__gm__ const int32_t *>(cu),
             reinterpret_cast<__gm__ const int32_t *>(kv), 0U, 0U, 0U, 0U, 0U};
+        const uint32_t batchEnd = BatchEnd(t);
+        if (t.numRequests != 0U && t.totalTokens / kDecodeRows == t.numRequests &&
+            t.totalTokens % kDecodeRows == 0U && t.batchBegin % kDecodeRows == 0U &&
+            batchEnd % kDecodeRows == 0U && batchEnd > t.batchBegin) {
+            const uint32_t req0 = t.batchBegin / kDecodeRows;
+            const uint32_t req1 = batchEnd / kDecodeRows;
+            const int32_t length = state.kv[req0];
+            bool uniform = state.cu[req0] == static_cast<int32_t>(t.batchBegin);
+            for (uint32_t request = req0; uniform && request < req1; ++request) {
+                uniform = state.cu[request + 1U] == static_cast<int32_t>((request + 1U) * kDecodeRows) &&
+                          state.kv[request] == length;
+            }
+            const int64_t position = static_cast<int64_t>(length) - kDecodeRows;
+            const uint32_t macros = MacroCount(t, {0U, kDecodeRows, position});
+            if (uniform && macros != 0U) {
+                const uint64_t total = static_cast<uint64_t>(req1 - req0) * macros;
+                state.uniformMacros = macros;
+                state.uniformPosition = position;
+                state.first = total * pair / t.usedCubeCores;
+                state.end = total * (pair + 1U) / t.usedCubeCores;
+                return state;
+            }
+        }
         State scan = state;
         Band band;
         uint64_t total = 0U;
@@ -120,6 +149,20 @@ struct Tasks {
 
     __aicore__ static inline bool Next(State &s, Coord &work)
     {
+        if (s.uniformMacros != 0U) {
+            if (s.first >= s.end) {
+                return false;
+            }
+            const uint32_t req = s.tiling->batchBegin / kDecodeRows +
+                static_cast<uint32_t>(s.first / s.uniformMacros);
+            const uint32_t firstMacro = static_cast<uint32_t>(s.first % s.uniformMacros);
+            const uint32_t count = static_cast<uint32_t>(s.end - s.first);
+            const uint32_t owned = PagedMin(count, s.uniformMacros - firstMacro);
+            work = {req, {kDecodeRows * req, kDecodeRows * (req + 1U), s.uniformPosition},
+                firstMacro, firstMacro + owned};
+            s.first += owned;
+            return true;
+        }
         Band band;
         while (s.prefix < s.end && NextBand(s, band)) {
             const uint64_t end = s.prefix + MacroCount(*s.tiling, band);
@@ -136,6 +179,78 @@ struct Tasks {
         return false;
     }
 };
+
+__aicore__ inline bool HasCompleteDecodeMacros(const PagedTilingData &t, int64_t position)
+{
+    return position == kDecodeHistory && t.regionSize == kDecodeRegionSize && t.seqK >= kDecodeColumns;
+}
+
+__aicore__ inline bool UsePageDmaMessages(const PagedTilingData &t, const Tasks::State &owner)
+{
+    return sizeof(QkInputType) == 1U && HasCompleteDecodeMacros(t, owner.uniformPosition) &&
+        owner.uniformMacros == kDecodeColumns / kMacroColumns &&
+        t.summariesPerPage == 16U && t.pageCols >= 1024U && t.blockTableStrideRequest % 8U == 0U &&
+        UseStridedPagedKeyCopy(t.cacheStridePage, t.cacheStrideRegion, t.summariesPerPage,
+            QkInputDim(t), t.numPhysicalPages, t.seqK);
+}
+
+__aicore__ __attribute__((noinline)) inline void ProducePageDmaMessages(
+    const PagedTilingData &t, GM_ADDR table, Tasks::State &owner, TPipe *pipe)
+{
+    for (uint32_t slot = 0U; slot < kSlots; ++slot) {
+        Sync::AivArriveVecReady(slot);
+    }
+    TBuf<TPosition::VECCALC> tableBuffer;
+    pipe->InitBuffer(tableBuffer, 128U);
+    auto local = tableBuffer.Get<int32_t>();
+    const auto *page = reinterpret_cast<__ubuf__ const int32_t *>(local.GetPhyAddr());
+    GlobalTensor<int32_t> meta;
+    meta.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(table));
+    const auto event = pipe->AllocEventID<HardEvent::MTE2_S>();
+    uint32_t sequence = 0U;
+    Tasks::Coord work;
+    while (Tasks::Next(owner, work)) {
+        for (uint32_t macro = work.firstMacro; macro < work.endMacro; ++macro) {
+            if (sequence >= kPageDmaDepth) {
+                AscendC::CrossCoreWaitFlag<4, PIPE_S>(kPageDmaConsumed);
+            }
+            auto *msg = PageDmaRing() + (sequence++ % kPageDmaDepth);
+            const uint64_t index = static_cast<uint64_t>(work.request) * t.blockTableStrideRequest + macro * 32U;
+            DataCopy(local, meta[index], 32U);
+            SetFlag<HardEvent::MTE2_S>(event);
+            WaitFlag<HardEvent::MTE2_S>(event);
+            const int64_t firstDelta = static_cast<int64_t>(page[1]) - page[0];
+            if (firstDelta > 0 && static_cast<int64_t>(page[2]) - page[1] == firstDelta) {
+                // Let the Cube loader recognize and coalesce a positive affine run.
+                msg->count = 0U;
+                AscendC::CrossCoreSetFlag<4, PIPE_S>(kPageDmaReady);
+                continue;
+            }
+            uint32_t count = 0U;
+            uint32_t i = 0U;
+            for (; i < 32U;) {
+                const uint32_t current = static_cast<uint32_t>(page[i]);
+                if (current >= t.numPhysicalPages) {
+                    break;
+                }
+                const uint32_t next = i + 1U < 32U ? static_cast<uint32_t>(page[i + 1U]) : t.numPhysicalPages;
+                const bool paired = next > current && next < t.numPhysicalPages;
+                const uint64_t header = static_cast<uint64_t>(current) * t.cacheStridePage |
+                    (static_cast<uint64_t>(i) << 40U) | (static_cast<uint64_t>(paired) << 45U);
+                msg->packed[count][0] = header;
+                msg->packed[count][1] = paired ? static_cast<uint64_t>(next - current) * t.cacheStridePage : 0U;
+                ++count;
+                i += paired ? 2U : 1U;
+            }
+            msg->count = i == 32U ? count : 0U;
+            AscendC::CrossCoreSetFlag<4, PIPE_S>(kPageDmaReady);
+        }
+    }
+    for (uint32_t i = 0U; i < PagedMin(kPageDmaDepth, sequence); ++i) {
+        AscendC::CrossCoreWaitFlag<4, PIPE_S>(kPageDmaConsumed);
+    }
+    pipe->ReleaseEventID<HardEvent::MTE2_S>(event);
+}
 
 using Scheduler = SparseIndexer::Common::Block::BlockScheduler<Tasks>;
 
@@ -157,6 +272,21 @@ template <class Stage>
 __aicore__ inline void VisitBand(const PagedTilingData &t, const Tasks::Coord &work, Stage &stage)
 {
     stage.PrepareBand(work);
+    if (work.band.endQuery - work.band.firstQuery == kDecodeRows &&
+        HasCompleteDecodeMacros(t, work.band.firstPosition) && work.endMacro <= kDecodeColumns / kMacroColumns) {
+        const uint32_t q = work.band.firstQuery;
+        for (uint32_t macro = work.firstMacro; macro < work.endMacro; ++macro) {
+            const uint32_t begin = macro * kMacroColumns;
+            stage.BeginMacro(work, macro, kMacroColumns);
+            stage.BeginRows(work.band, q, kDecodeRows);
+            stage.Step(work.band, Tile{q, kDecodeRows, begin, kColumns});
+            stage.Step(work.band, Tile{q, kDecodeRows, begin + kColumns, kColumns});
+            stage.Step(work.band, Tile{q, kDecodeRows, begin + 2U * kColumns, kColumns});
+            stage.Step(work.band, Tile{q, kDecodeRows, begin + 3U * kColumns, kColumns});
+            stage.EndMacro();
+        }
+        return;
+    }
     for (uint32_t macro = work.firstMacro; macro < work.endMacro; ++macro) {
         const uint32_t macroBase = macro * kMacroColumns;
         const uint32_t extent = Extent(t, work.band, macro);
@@ -218,7 +348,7 @@ class CubeStages {
 public:
     __aicore__ inline CubeStages(const PagedTilingData &t, TPipe *pipe) : t_(t), pipe_(pipe) {}
 
-    __aicore__ inline void Init(GM_ADDR q, GM_ADDR k, GM_ADDR table, GM_ADDR cu)
+    __aicore__ inline void Init(GM_ADDR q, GM_ADDR k, GM_ADDR table, GM_ADDR cu, bool descriptors)
     {
         SetMMRowMajor();
         query_.SetGlobalBuffer(reinterpret_cast<__gm__ QkInputType *>(q));
@@ -239,6 +369,7 @@ public:
         operandsReady_ = pipe_->AllocEventID<HardEvent::MTE1_M>();
         cubeReady_ = pipe_->AllocEventID<HardEvent::M_FIX>();
         key_.Init(k, table, cu, &t_, pipe_);
+        pageDmaEnabled_ = descriptors;
     }
 
     __aicore__ inline void PrepareBand(const Tasks::Coord &work)
@@ -311,7 +442,24 @@ public:
         SetFlag<HardEvent::M_MTE1>(operandFree_[slot]);
         SetFlag<HardEvent::M_FIX>(cubeReady_);
         WaitFlag<HardEvent::M_FIX>(cubeReady_);
-        if (UseDualFix(tile)) {
+        if (tile.rows <= kRowsPerVec) {
+            CrossCoreWaitFlag<Sync::kSyncMode, PIPE_FIX>(Sync::kVecToCube + slot);
+            FixpipeParamsC310<CO2Layout::ROW_MAJOR> params;
+            params.mSize = m;
+            params.nSize = n;
+            params.srcStride = m;
+            params.dstStride = kColumns;
+            params.dualDstCtl = 0U;
+            params.reluEn = true;
+            params.subBlockId = 0U;
+            params.params.ndNum = 1U;
+            params.params.srcNdStride = 0U;
+            params.params.dstNdStride = 0U;
+            Fixpipe<float, float, PAGED_FIX_TO_UB_ROW_MAJOR>(
+                result_[slot].Get<float>(), c[slot * kL0Rows * kColumns], params);
+            CrossCoreSetFlag<Sync::kSyncMode, PIPE_FIX>(Sync::kCubeToVec + slot);
+            SetFlag<HardEvent::FIX_M>(resultFree_[slot]);
+        } else if (UseDualFix(tile)) {
             Sync::AicWaitCubeReady(slot);
             FixpipeParamsC310<CO2Layout::ROW_MAJOR> params;
             params.mSize = m;
@@ -327,10 +475,9 @@ public:
                 result_[slot].Get<float>(), c[slot * kL0Rows * kColumns], params);
             Sync::AicArriveCubeDone(slot);
             SetFlag<HardEvent::FIX_M>(resultFree_[slot]);
-        } else
-        {
-        MmadBlock::PublishCubeResult(kHeadCount, c, result_[slot].Get<float>(),
-            resultFree_[slot], m, n, tile.rows, tile.columns, slot);
+        } else {
+            MmadBlock::PublishCubeResult(kHeadCount, c, result_[slot].Get<float>(),
+                resultFree_[slot], m, n, tile.rows, tile.columns, slot);
         }
     }
 
@@ -398,7 +545,7 @@ private:
     {
         const uint32_t count = Extent(t_, work.band, macro);
         key_.PrepareKeyMacroToL1(work.request, macro * kMacroColumns, count, slot,
-            PagedAlignUp(count, 16U));
+            PagedAlignUp(count, 16U), pageDmaEnabled_ ? &pageDmaSequence_ : nullptr);
     }
 
     __aicore__ inline static void LoadNz(LocalTensor<QkInputType> dst, LocalTensor<QkInputType> src,
@@ -435,6 +582,8 @@ private:
     uint32_t keySlot_ = 0U;
     uint32_t keyRows_ = 0U;
     uint32_t keyBase_ = 0U;
+    uint32_t pageDmaSequence_ = 0U;
+    bool pageDmaEnabled_ = false;
 };
 
 class VectorStages {
@@ -505,6 +654,9 @@ public:
     __aicore__ inline void Step(const Band &band, const Tile &tile)
     {
         const uint32_t slot = sequence_++ % kSlots;
+        if (tile.rows <= kRowsPerVec && subRow_ != 0U) {
+            return;
+        }
         Sync::AivWaitCubeDone(slot);
         if (localRows_ != 0U) {
             WaitFlag<HardEvent::MTE3_V>(storeFree_[slot]);
@@ -595,9 +747,10 @@ __aicore__ __attribute__((noinline)) inline void RunResidentCube(
     const PagedTilingData &t, GM_ADDR q, GM_ADDR k, GM_ADDR table,
     GM_ADDR cu, GM_ADDR kv, TPipe *pipe)
 {
+    auto owner = Tasks::Own(t, cu, kv, GetBlockIdx());
     CubeStages stage(t, pipe);
-    stage.Init(q, k, table, cu);
-    Scheduler tasks(Tasks::Own(t, cu, kv, GetBlockIdx()));
+    stage.Init(q, k, table, cu, UsePageDmaMessages(t, owner));
+    Scheduler tasks(owner);
     Tasks::Coord work;
     while (tasks.Next(work)) {
         VisitBand(t, work, stage);
@@ -607,11 +760,16 @@ __aicore__ __attribute__((noinline)) inline void RunResidentCube(
 }
 
 __aicore__ __attribute__((noinline)) inline void RunResidentVector(
-    const PagedTilingData &t, GM_ADDR weights, GM_ADDR output, GM_ADDR cu, GM_ADDR kv, TPipe *pipe)
+    const PagedTilingData &t, GM_ADDR weights, GM_ADDR output, GM_ADDR cu, GM_ADDR kv, GM_ADDR table, TPipe *pipe)
 {
+    auto owner = Tasks::Own(t, cu, kv, GetBlockIdx() / GetTaskRation());
+    if (GetSubBlockIdx() == 1U && UsePageDmaMessages(t, owner)) {
+        ProducePageDmaMessages(t, table, owner, pipe);
+        return;
+    }
     VectorStages stage(t, pipe);
     stage.Init(weights, output);
-    Scheduler tasks(Tasks::Own(t, cu, kv, GetBlockIdx() / GetTaskRation()));
+    Scheduler tasks(owner);
     Tasks::Coord work;
     while (tasks.Next(work)) {
         VisitBand(t, work, stage);
@@ -634,7 +792,7 @@ __aicore__ inline void Run(
         if ASCEND_IS_AIC {
             RunResidentCube(t, q, key, table, cu, kv, pipe);
         } else {
-            RunResidentVector(t, weights, output, cu, kv, pipe);
+            RunResidentVector(t, weights, output, cu, kv, table, pipe);
         }
         FusedTopKStrategy::Run(output, kv, cu, ids, workspace, t, t.reservedStride0, pipe);
         if (t.batchTokens == 0U) {
