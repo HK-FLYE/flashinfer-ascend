@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include "kernel_operator.h"
+#include <c_api/asc_simd.h>
 #include "request.hpp"
 #include "primitive/topk_fp32.hpp"
 
@@ -30,6 +31,29 @@ __aicore__ constexpr uint32_t AlignUp(uint32_t value, uint32_t alignment)
     return (value + alignment - 1U) / alignment * alignment;
 }
 
+// Compact positions are bounded independently of the maximum row length.
+struct WidePrefixWorkspace {
+    static constexpr uint32_t kMaxElements = 6U * kRadixTile;
+    static constexpr uint32_t kMaxPositions = kRadixTile;
+    static constexpr uint32_t kPositions = kMaxElements * sizeof(uint32_t);
+    static constexpr uint32_t kHistogram = kPositions + kMaxPositions * sizeof(uint32_t);
+    static constexpr uint32_t kBytes = kHistogram +
+        SparseTopK::DefaultHighPrefixWorkspace::kCountOffset * sizeof(uint32_t) + kDmaBlockBytes;
+};
+static_assert(WidePrefixWorkspace::kMaxElements < UINT16_MAX);
+
+struct StreamTopKWorkspace {
+    static constexpr uint32_t kSeed = kRadixTile;
+    static constexpr uint32_t kScan = (3U * kRadixTile) / 2U;
+    static constexpr uint32_t kRefreshSlack = 3U * kScoreTile;
+    static constexpr uint32_t kCapacity = 2U * kRadixTile;
+    static constexpr uint32_t kIds = kCapacity * sizeof(uint32_t);
+    static constexpr uint32_t kTile = 2U * kIds;
+    static constexpr uint32_t kHistogram = kTile + 2U * kScan * sizeof(float);
+    static constexpr uint32_t kBytes = kHistogram +
+        SparseTopK::DefaultHighPrefixWorkspace::kCountOffset * sizeof(uint32_t) + kDmaBlockBytes;
+};
+
 struct SelectionWorkspace {
     static constexpr uint32_t kScore = 0U;
     static constexpr uint32_t kIndex = kScore + kScoreTile * sizeof(float);
@@ -39,10 +63,14 @@ struct SelectionWorkspace {
     static constexpr uint32_t kMerge = kRetained + kRadixTile * sizeof(uint32_t) + kDmaBlockBytes;
     static constexpr uint32_t kJointExtra = kMaxTopK / kPairElements;
     static constexpr uint32_t kOrderValues = kMerge + (kRadixTile + kJointExtra) * sizeof(uint32_t);
-    static constexpr uint32_t kOrderIds = kOrderValues + kMaxTopK * sizeof(float);
+    static constexpr uint32_t kOrdinaryIds = kOrderValues + kMaxTopK * sizeof(float);
+    static constexpr uint32_t kOrderIds = AlignUp(
+        kOrdinaryIds > WidePrefixWorkspace::kBytes ? kOrdinaryIds : WidePrefixWorkspace::kBytes,
+        kDmaBlockBytes);
     static constexpr uint32_t kBytes = AlignUp(kOrderIds + kMaxTopK * sizeof(uint32_t), kWorkspaceAlignment);
 };
 static_assert(SelectionWorkspace::kOrderIds >= SparseTopK::kWorkspaceBytes);
+static_assert(SelectionWorkspace::kOrderIds >= StreamTopKWorkspace::kBytes);
 constexpr float kInvalidScore = -1.0e29F;
 // 相同分数保留逻辑编号升序，稳定基数排序维持平局次序。
 constexpr Reg::CastTrait kIdIntToFloat = {Reg::RegLayout::UNKNOWN, Reg::SatMode::NO_SAT,
@@ -227,6 +255,7 @@ __simd_vf__ void BuildCombinedKeys(__ubuf__ uint32_t *combinedKeys,
 }
 
 // 合并编号写入临时区，所有旧映射读取完成后再回写。
+template <bool FinalIds = false>
 __simd_vf__ void GatherMergedCandidates(__ubuf__ uint32_t *outKeys,
                                         __ubuf__ uint32_t *mergedIds,
                                         __ubuf__ uint32_t *selectedPositions,
@@ -270,7 +299,24 @@ __simd_vf__ void GatherMergedCandidates(__ubuf__ uint32_t *outKeys,
         Reg::Gather(oldId, previousIds, safeOld, all);
         Reg::Gather(newId, incomingIds, safeNew, all);
         Reg::Select(id, oldId, newId, isOld);
-        Reg::StoreAlign<uint32_t>(outKeys + offset, key, all);
+        if constexpr (FinalIds) {
+            Reg::MaskReg hasKey, valid;
+            Reg::RegTensor<float> idFloat, negativeId, negativeInfinity;
+            Reg::RegTensor<uint32_t> invalidId;
+            Reg::Compare<uint32_t, CMPMODE::GT>(hasKey, key, zero, all);
+            Reg::And(valid, inTopK, hasKey, all);
+            Reg::Cast<float, int32_t, kIdIntToFloat>(idFloat,
+                reinterpret_cast<Reg::RegTensor<int32_t> &>(id), all);
+            Reg::Muls(negativeId, idFloat, -1.0F, all);
+            Reg::Duplicate(negativeInfinity, -__builtin_inff());
+            Reg::Duplicate(invalidId, UINT32_MAX);
+            Reg::Select(negativeId, negativeId, negativeInfinity, valid);
+            Reg::Select(id, id, invalidId, valid);
+            Reg::StoreAlign<float>(reinterpret_cast<__ubuf__ float *>(outKeys) + offset,
+                negativeId, all);
+        } else {
+            Reg::StoreAlign<uint32_t>(outKeys + offset, key, all);
+        }
         Reg::StoreAlign<uint32_t>(mergedIds + offset, id, all);
     }
 }
@@ -409,6 +455,402 @@ __aicore__ inline bool ScoreWorse(float a, uint32_t ai, float b, uint32_t bi)
     return a < b || (a == b && ai > bi);
 }
 
+__simd_vf__ void FindWideHighPrefix(__ubuf__ uint32_t *histogram, __ubuf__ uint32_t *keys,
+    __ubuf__ uint32_t *b0, __ubuf__ uint32_t *b1, __ubuf__ uint32_t *b2, __ubuf__ uint32_t *rank,
+    uint16_t loops, uint32_t bottomK)
+{
+    using namespace SparseTopK::RadixDetail;
+    using SparseTopK::Detail::PrefixStageFence;
+    PrefixStageFence();
+    HistogramsInline<0U>(histogram, keys, b0, b1, b2, loops);
+    PrefixStageFence();
+    FindTargetBinInline<false>(b0, rank, histogram, rank, bottomK);
+    PrefixStageFence();
+    HistogramsInline<1U>(histogram, keys, b0, b1, b2, loops);
+    PrefixStageFence();
+    FindTargetBinInline<true>(b1, rank, histogram, rank, 0U);
+}
+
+__simd_vf__ void CompactWideHighPrefix(__ubuf__ uint32_t *positions, __ubuf__ uint32_t *keys,
+    __ubuf__ uint32_t *b0, __ubuf__ uint32_t *b1, __ubuf__ uint32_t *countOut, uint32_t aligned)
+{
+    SparseTopK::Detail::CompactHighPrefixPositions(positions, keys, b0, b1, countOut, aligned);
+}
+
+__simd_vf__ void EmitWideValidIds(__ubuf__ uint32_t *output, __ubuf__ uint32_t *keys, uint32_t count)
+{
+    using SparseTopK::kKeyLanes;
+    auto all = Reg::CreateMask<uint32_t, Reg::MaskPattern::ALL>();
+    Reg::RegTensor<uint32_t> zero;
+    Reg::Duplicate(zero, 0U);
+    Reg::ClearSpr<SpecialPurposeReg::AR>();
+    Reg::UnalignRegForStore unalign;
+    for (uint32_t offset = 0U; offset < count; offset += kKeyLanes) {
+        uint32_t remaining = count - offset;
+        auto active = Reg::UpdateMask<uint32_t>(remaining);
+        Reg::RegTensor<uint32_t> key, id, packed;
+        Reg::MaskReg valid;
+        Reg::LoadAlign(key, keys + offset);
+        Reg::Arange(reinterpret_cast<Reg::RegTensor<int32_t> &>(id), static_cast<int32_t>(offset));
+        Reg::Compare<uint32_t, CMPMODE::GT>(valid, key, zero, active);
+        Reg::Squeeze<uint32_t, Reg::GatherMaskMode::STORE_REG>(packed, id, valid);
+        Reg::StoreUnAlign<uint32_t, Reg::PostLiteral::POST_MODE_UPDATE>(output, packed, unalign);
+    }
+    Reg::StoreUnAlignPost(output, unalign);
+}
+
+__simd_callee__ inline void EmitDenseWideIds(__ubuf__ uint32_t *outputIds,
+    __ubuf__ uint32_t *keys,
+    __ubuf__ uint32_t *thresholdPtr, uint32_t count, uint32_t keepCount)
+{
+    using SparseTopK::kKeyLanes;
+    auto all = Reg::CreateMask<uint32_t, Reg::MaskPattern::ALL>();
+    Reg::RegTensor<uint32_t> threshold, zero, one, seen, limit, greaterCounts;
+    Reg::LoadAlign<uint32_t, Reg::LoadDist::DIST_BRC_B32>(threshold, thresholdPtr);
+    Reg::Duplicate(zero, 0U);
+    Reg::Duplicate(one, 1U);
+    Reg::Duplicate(seen, 0U);
+    Reg::Duplicate(limit, keepCount);
+    Reg::Duplicate(greaterCounts, 0U);
+    for (uint32_t offset = 0U; offset < count; offset += kKeyLanes) {
+        uint32_t remaining = count - offset;
+        auto active = Reg::UpdateMask<uint32_t>(remaining);
+        Reg::RegTensor<uint32_t> key, increment;
+        Reg::MaskReg greater;
+        Reg::LoadAlign(key, keys + offset);
+        Reg::Compare<uint32_t, CMPMODE::GT>(greater, key, threshold, active);
+        Reg::Select(increment, one, zero, greater);
+        Reg::Add(greaterCounts, greaterCounts, increment, all);
+    }
+    Reg::RegTensor<uint32_t> sum, broadcast;
+    Reg::Reduce<Reg::ReduceType::SUM>(sum, greaterCounts, all);
+    Reg::Gather(broadcast, sum, zero);
+    Reg::Sub(limit, limit, broadcast, all);
+    Reg::ClearSpr<SpecialPurposeReg::AR>();
+    Reg::UnalignRegForStore unalign;
+    for (uint32_t offset = 0U; offset < count; offset += kKeyLanes) {
+        uint32_t remaining = count - offset;
+        auto active = Reg::UpdateMask<uint32_t>(remaining);
+        Reg::RegTensor<uint32_t> key, id, packed, prefix, rank, increment;
+        Reg::MaskReg greater, equal, withinLimit, takeEqual, selected;
+        Reg::LoadAlign(key, keys + offset);
+        Reg::Arange(reinterpret_cast<Reg::RegTensor<int32_t> &>(id), static_cast<int32_t>(offset));
+        Reg::Compare<uint32_t, CMPMODE::GT>(greater, key, threshold, active);
+        Reg::Compare<uint32_t, CMPMODE::EQ>(equal, key, threshold, active);
+        Reg::Unsqueeze<uint32_t>(prefix, equal);
+        Reg::Add(rank, prefix, seen, all);
+        Reg::Compare<uint32_t, CMPMODE::LT>(withinLimit, rank, limit, all);
+        Reg::Select(increment, one, zero, equal);
+        Reg::Reduce<Reg::ReduceType::SUM>(sum, increment, all);
+        Reg::Gather(broadcast, sum, zero);
+        Reg::Add(seen, seen, broadcast, all);
+        Reg::And(takeEqual, equal, withinLimit, active);
+        Reg::Or(selected, greater, takeEqual, active);
+        Reg::Squeeze<uint32_t, Reg::GatherMaskMode::STORE_REG>(packed, id, selected);
+        Reg::StoreUnAlign<uint32_t, Reg::PostLiteral::POST_MODE_UPDATE>(outputIds, packed, unalign);
+    }
+    Reg::StoreUnAlignPost(outputIds, unalign);
+}
+
+__simd_vf__ void FinishDenseWidePrefix(__ubuf__ uint32_t *input, __ubuf__ uint32_t *histogram,
+    __ubuf__ uint32_t *b0, __ubuf__ uint32_t *b1, __ubuf__ uint32_t *b2, __ubuf__ uint32_t *b3,
+    __ubuf__ uint32_t *rank, __ubuf__ uint32_t *outputIds, uint32_t count, uint32_t aligned,
+    uint32_t keepCount)
+{
+    using namespace SparseTopK::RadixDetail;
+    using SparseTopK::Detail::PrefixStageFence;
+    PrefixStageFence();
+    HistogramsInline<2U>(histogram, input, b0, b1, b2, aligned / kRadixBlockElements);
+    PrefixStageFence();
+    FindTargetBinInline<true>(b2, rank, histogram, rank, 0U);
+    PrefixStageFence();
+    HistogramsInline<3U>(histogram, input, b0, b1, b2, aligned / kRadixBlockElements);
+    PrefixStageFence();
+    FindTargetBinInline<true, true>(b3, rank, histogram, rank, 0U, b0, b1, b2);
+    PrefixStageFence();
+    EmitDenseWideIds(outputIds, input, rank, count, keepCount);
+}
+
+template <bool Final>
+__simd_vf__ void RankStreamKeys(__ubuf__ uint32_t *keys, __ubuf__ uint32_t *histogram,
+    __ubuf__ uint32_t *mapping, __ubuf__ uint32_t *output, uint32_t count,
+    uint32_t aligned, uint32_t keep)
+{
+    using Offsets = SparseTopK::DefaultHighPrefixWorkspace;
+    using namespace SparseTopK::RadixDetail;
+    using SparseTopK::Detail::PrefixStageFence;
+    auto b0 = histogram + Offsets::kBucket0Offset;
+    auto b1 = histogram + Offsets::kBucket1Offset;
+    auto b2 = histogram + Offsets::kBucket2Offset;
+    auto b3 = histogram + Offsets::kBucket3Offset;
+    auto rank = histogram + Offsets::kRankOffset;
+    const uint16_t loops = aligned / kRadixBlockElements;
+    PrefixStageFence();
+    HistogramsInline<0U>(histogram, keys, b0, b1, b2, loops);
+    PrefixStageFence();
+    FindTargetBinInline<false>(b0, rank, histogram, rank, aligned - keep + 1U);
+    PrefixStageFence();
+    HistogramsInline<1U>(histogram, keys, b0, b1, b2, loops);
+    PrefixStageFence();
+    FindTargetBinInline<true>(b1, rank, histogram, rank, 0);
+    PrefixStageFence();
+    HistogramsInline<2U>(histogram, keys, b0, b1, b2, loops);
+    PrefixStageFence();
+    FindTargetBinInline<true>(b2, rank, histogram, rank, 0);
+    PrefixStageFence();
+    HistogramsInline<3U>(histogram, keys, b0, b1, b2, loops);
+    PrefixStageFence();
+    FindTargetBinInline<true,true>(b3, rank, histogram, rank, 0, b0, b1, b2);
+    if constexpr (Final) {
+        PrefixStageFence();
+        SparseTopK::Detail::GatherPrefixFinalIds(output, keys, mapping, rank, count, keep);
+    }
+}
+
+template <bool Full>
+__simd_callee__ inline void SqueezeStreamPositions(__ubuf__ uint32_t *positions, __ubuf__ float *raw,
+    __ubuf__ uint32_t *countOut, uint32_t count, float threshold)
+{
+    using SparseTopK::kKeyLanes;
+    auto all = Reg::CreateMask<uint32_t, Reg::MaskPattern::ALL>();
+    Reg::RegTensor<float> cut;
+    Reg::RegTensor<uint32_t> ids, step;
+    Reg::Duplicate(cut, threshold);
+    Reg::Duplicate(step, kKeyLanes);
+    Reg::Arange(reinterpret_cast<Reg::RegTensor<int32_t> &>(ids), 0);
+    Reg::ClearSpr<SpecialPurposeReg::AR>();
+    Reg::UnalignRegForStore unalign;
+    for (uint32_t offset = 0; offset < count; offset += kKeyLanes) {
+        uint32_t remaining = count - offset;
+        auto active = all;
+        if constexpr (!Full) active = Reg::UpdateMask<float>(remaining);
+        Reg::RegTensor<float> values;
+        Reg::RegTensor<uint32_t> packed;
+        Reg::MaskReg selected;
+        Reg::LoadAlign(values, raw + offset);
+        Reg::Compare<float, CMPMODE::GT>(selected, values, cut, active);
+        Reg::Squeeze<uint32_t, Reg::GatherMaskMode::STORE_REG>(packed, ids, selected);
+        Reg::StoreUnAlign<uint32_t, Reg::PostLiteral::POST_MODE_UPDATE>(positions, packed, unalign);
+        Reg::Add(ids, ids, step, all);
+    }
+    Reg::StoreUnAlignPost(positions, unalign);
+    asc_mem_bar(VST_VLD);
+    asc_storealign_squeeze_status(countOut);
+    asc_mem_bar(VST_LD);
+}
+
+template <bool FromRaw, bool Refresh, bool Positive = false>
+__simd_callee__ inline void GatherStreamCandidatesInline(__ubuf__ uint32_t *destKeys, __ubuf__ uint32_t *destIds,
+    __ubuf__ uint32_t *inputKeys, __ubuf__ uint32_t *inputIds, __ubuf__ uint32_t *selected,
+    uint32_t count, uint32_t start)
+{
+    using SparseTopK::kKeyLanes;
+    auto all = Reg::CreateMask<uint32_t, Reg::MaskPattern::ALL>();
+    Reg::RegTensor<uint32_t> zero, signBit, ones, base;
+    Reg::Duplicate(zero, 0U);
+    Reg::Duplicate(signBit, 0x80000000U);
+    Reg::Duplicate(ones, UINT32_MAX);
+    Reg::Duplicate(base, start);
+    for (uint32_t offset = 0U; offset < count; offset += kKeyLanes) {
+        uint32_t remaining = count - offset;
+        auto active = Reg::UpdateMask<uint32_t>(remaining);
+        Reg::RegTensor<uint32_t> position, key, id;
+        Reg::LoadAlign(position, selected + offset);
+        Reg::Select(position, position, zero, active);
+        Reg::Gather(key, inputKeys, position, all);
+        if constexpr (FromRaw && Positive) {
+            Reg::Xor(key, key, signBit, all);
+        } else if constexpr (FromRaw) {
+            Reg::RegTensor<uint32_t> sign, xorMask;
+            Reg::RegTensor<float> zeroFloat;
+            Reg::MaskReg numericZero, negative;
+            Reg::Duplicate(zeroFloat, 0.0f);
+            Reg::Compare<float, CMPMODE::EQ>(numericZero,
+                reinterpret_cast<Reg::RegTensor<float> &>(key), zeroFloat, all);
+            Reg::Select(key, zero, key, numericZero);
+            Reg::And(sign, key, signBit, all);
+            Reg::Compare<uint32_t, CMPMODE::GT>(negative, sign, zero, all);
+            Reg::Select(xorMask, ones, signBit, negative);
+            Reg::Xor(key, key, xorMask, all);
+        }
+        if constexpr (Refresh) {
+            Reg::Gather(id, inputIds, position, all);
+        } else {
+            Reg::Add(id, position, base, all);
+        }
+        Reg::Select(key, key, zero, active);
+        Reg::StoreAlign(destKeys + offset, key, all);
+        Reg::StoreAlign(destIds + offset, id, all);
+    }
+}
+
+template <bool FromRaw, bool Refresh>
+__simd_vf__ void GatherStreamCandidates(__ubuf__ uint32_t *destKeys, __ubuf__ uint32_t *destIds,
+    __ubuf__ uint32_t *inputKeys, __ubuf__ uint32_t *inputIds, __ubuf__ uint32_t *selected,
+    uint32_t count, uint32_t start)
+{
+    GatherStreamCandidatesInline<FromRaw, Refresh>(
+        destKeys, destIds, inputKeys, inputIds, selected, count, start);
+}
+
+template <bool FindGreater>
+__simd_callee__ inline void ProbeStreamData(__ubuf__ uint32_t *input,
+    __ubuf__ uint32_t *flag, uint32_t count, uint32_t reference)
+{
+    using SparseTopK::kKeyLanes;
+    auto all = Reg::CreateMask<uint32_t, Reg::MaskPattern::ALL>();
+    auto none = Reg::CreateMask<uint32_t, Reg::MaskPattern::ALLF>();
+    Reg::RegTensor<uint32_t> one, zero, limit;
+    Reg::Duplicate(one, 1U);
+    Reg::Duplicate(zero, 0U);
+    Reg::Duplicate(limit, reference);
+    Reg::MaskReg seen = none;
+    for (uint32_t offset = 0U; offset < count; offset += kKeyLanes) {
+        Reg::RegTensor<uint32_t> key;
+        Reg::MaskReg selected;
+        uint32_t remaining = count - offset;
+        auto active = Reg::UpdateMask<uint32_t>(remaining);
+        Reg::LoadAlign(key, input + offset);
+        if constexpr (FindGreater) {
+            Reg::Compare<float, CMPMODE::GT>(selected,
+                reinterpret_cast<Reg::RegTensor<float>&>(key),
+                reinterpret_cast<Reg::RegTensor<float>&>(limit), active);
+        } else {
+            Reg::Compare<uint32_t, CMPMODE::NE>(selected, key, limit, active);
+        }
+        Reg::Or(seen, seen, selected, all);
+    }
+    Reg::RegTensor<uint32_t> lanes, sum;
+    Reg::Select(lanes, one, zero, seen);
+    Reg::Reduce<Reg::ReduceType::SUM>(sum, lanes, all);
+    uint32_t lane = 1U;
+    auto single = Reg::UpdateMask<uint32_t>(lane);
+    Reg::StoreAlign(flag, sum, single);
+}
+
+__simd_vf__ void DetectStreamUniformSeed(__ubuf__ uint32_t *input, __ubuf__ uint32_t *flag,
+    uint32_t count, uint32_t key)
+{
+    ProbeStreamData<false>(input, flag, count, key);
+}
+
+__simd_vf__ void InitUniformStream(__ubuf__ uint32_t *keys, __ubuf__ uint32_t *ids,
+    uint32_t keep, uint32_t key)
+{
+    using SparseTopK::kKeyLanes;
+    auto all = Reg::CreateMask<uint32_t, Reg::MaskPattern::ALL>();
+    Reg::RegTensor<uint32_t> reference, zero;
+    Reg::Duplicate(reference, key);
+    Reg::Duplicate(zero, 0U);
+    for (uint32_t offset=0U; offset<keep; offset+=kKeyLanes) {
+        uint32_t remaining = keep - offset;
+        auto active = Reg::UpdateMask<uint32_t>(remaining);
+        Reg::RegTensor<uint32_t> id, values;
+        Reg::Arange(reinterpret_cast<Reg::RegTensor<int32_t>&>(id), static_cast<int32_t>(offset));
+        Reg::Select(values, reference, zero, active);
+        Reg::StoreAlign(keys+offset, values, all);
+        Reg::StoreAlign(ids+offset, id, all);
+    }
+}
+
+template <uint32_t Scan, bool Positive = false>
+__simd_callee__ inline void AppendStreamCandidatesImpl(__ubuf__ uint32_t *destKeys, __ubuf__ uint32_t *destIds,
+    __ubuf__ uint32_t *raw, __ubuf__ uint32_t *positions,
+    __ubuf__ uint32_t *countOut, uint32_t count, uint32_t start, float threshold)
+{
+    if (count == Scan) {
+        SqueezeStreamPositions<true>(positions, reinterpret_cast<__ubuf__ float *>(raw), countOut, count, threshold);
+    } else {
+        SqueezeStreamPositions<false>(positions, reinterpret_cast<__ubuf__ float *>(raw), countOut, count, threshold);
+    }
+    const uint32_t accepted = countOut[0] / sizeof(uint32_t);
+    GatherStreamCandidatesInline<true, false, Positive>(
+        destKeys, destIds, raw, nullptr, positions, accepted, start);
+}
+
+template <uint32_t Scan, bool Positive>
+__simd_vf__ void AppendStreamCandidates(__ubuf__ uint32_t *destKeys, __ubuf__ uint32_t *destIds,
+    __ubuf__ uint32_t *raw, __ubuf__ uint32_t *positions,
+    __ubuf__ uint32_t *countOut, uint32_t count, uint32_t start, float threshold)
+{
+    AppendStreamCandidatesImpl<Scan, Positive>(destKeys, destIds, raw, positions, countOut, count, start, threshold);
+}
+
+template <uint32_t Scan>
+__simd_vf__ void AppendUniformStreamCandidates(__ubuf__ uint32_t *destKeys, __ubuf__ uint32_t *destIds,
+    __ubuf__ uint32_t *raw, __ubuf__ uint32_t *positions,
+    __ubuf__ uint32_t *countOut, uint32_t count, uint32_t start, float threshold)
+{
+    ProbeStreamData<true>(raw, countOut, count, __builtin_bit_cast(uint32_t, threshold));
+    asc_mem_bar(VST_LD);
+    if (countOut[0] != 0U) {
+        AppendStreamCandidatesImpl<Scan>(destKeys, destIds, raw, positions, countOut, count, start, threshold);
+    }
+}
+
+__simd_vf__ void EmitStreamSeed(__ubuf__ uint32_t *positions, __ubuf__ uint32_t *input,
+    __ubuf__ uint32_t *rank, uint32_t count, uint32_t keep)
+{
+    EmitDenseWideIds(positions, input, rank, count, keep);
+}
+
+__simd_vf__ void RefineStreamSeed(__ubuf__ uint32_t *keys, __ubuf__ uint32_t *mapping,
+    __ubuf__ uint32_t *positions, __ubuf__ uint32_t *histogram, uint32_t count,
+    uint32_t aligned, uint32_t keep)
+{
+    using Offsets = SparseTopK::DefaultHighPrefixWorkspace;
+    using namespace SparseTopK::RadixDetail;
+    using SparseTopK::Detail::PrefixStageFence;
+    auto b0 = histogram + Offsets::kBucket0Offset;
+    auto b1 = histogram + Offsets::kBucket1Offset;
+    auto b2 = histogram + Offsets::kBucket2Offset;
+    auto b3 = histogram + Offsets::kBucket3Offset;
+    auto rank = histogram + Offsets::kRankOffset;
+    const uint16_t loops = aligned / kRadixBlockElements;
+    PrefixStageFence();
+    HistogramsInline<2U>(histogram, keys, b0, b1, b2, loops);
+    PrefixStageFence();
+    FindTargetBinInline<true>(b2, rank, histogram, rank, 0U);
+    PrefixStageFence();
+    HistogramsInline<3U>(histogram, keys, b0, b1, b2, loops);
+    PrefixStageFence();
+    FindTargetBinInline<true,true>(b3, rank, histogram, rank, 0U, b0, b1, b2);
+    PrefixStageFence();
+    EmitDenseWideIds(positions, keys, rank, count, keep);
+    PrefixStageFence();
+    GatherStreamCandidatesInline<false,true>(keys, mapping, keys, mapping, positions, keep, 0U);
+}
+
+__simd_vf__ void CompactUnderKValidIds(__ubuf__ uint32_t *outputIds,
+    __ubuf__ float *scores, uint32_t history)
+{
+    Reg::MaskReg all = Reg::CreateMask<uint32_t, Reg::MaskPattern::ALL>();
+    Reg::RegTensor<float> threshold;
+    Reg::RegTensor<int32_t> limit;
+    Reg::Duplicate(threshold, kInvalidScore);
+    Reg::Duplicate(limit, static_cast<int32_t>(history));
+    Reg::ClearSpr<AscendC::SpecialPurposeReg::AR>();
+    Reg::UnalignRegForStore alignIds;
+    for (uint32_t offset = 0U; offset < history; offset += 64U) {
+        Reg::RegTensor<float> values;
+        Reg::RegTensor<int32_t> positions;
+        Reg::RegTensor<uint32_t> packedIds;
+        Reg::MaskReg inRange;
+        Reg::MaskReg scoreValid;
+        Reg::MaskReg keep;
+        Reg::LoadAlign<float>(values, scores + offset);
+        Reg::Arange(positions, static_cast<int32_t>(offset));
+        Reg::Compare<int32_t, CMPMODE::LT>(inRange, positions, limit, all);
+        Reg::Compare<float, CMPMODE::GT>(scoreValid, values, threshold, all);
+        Reg::And(keep, inRange, scoreValid, all);
+        Reg::Squeeze<uint32_t, Reg::GatherMaskMode::STORE_REG>(packedIds,
+            reinterpret_cast<Reg::RegTensor<uint32_t> &>(positions), keep);
+        Reg::StoreUnAlign<uint32_t, Reg::PostLiteral::POST_MODE_UPDATE>(outputIds, packedIds, alignIds);
+    }
+    Reg::StoreUnAlignPost(outputIds, alignIds);
+}
+
+
 class Selector final {
 #if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510) && \
     defined(ORIG_DTYPE_QUERY) && defined(DT_FLOAT16) && defined(DT_BF16) && \
@@ -488,12 +930,6 @@ public:
             tokens_ == 0U || usedCubeCores_ == 0U) {
             return;
         }
-        // 每个 AIV 独占行条带，使用原始工作核编号。
-        const uint32_t workerCount = usedCubeCores_ * GetTaskRation();
-        const uint32_t worker = GetBlockIdx();
-        if (worker >= workerCount) {
-            return;
-        }
         const uint64_t rows = static_cast<uint64_t>(groups_) * tokens_;
         // 相邻短行共享搬运单元时，由同一 AIV 写入以避免竞争。
         uint32_t rowsPerUnit = 1U;
@@ -501,6 +937,11 @@ public:
             ++rowsPerUnit;
         }
         const uint64_t rowUnits = (rows + rowsPerUnit - 1U) / rowsPerUnit;
+        const uint32_t workerCount = SelectionWorkerCount(rowUnits);
+        const uint32_t worker = GetBlockIdx();
+        if (worker >= workerCount) {
+            return;
+        }
         for (uint64_t unit = worker; unit < rowUnits; unit += workerCount) {
             const uint64_t begin = unit * rowsPerUnit;
             const uint64_t end = Min(static_cast<uint32_t>(rows - begin), rowsPerUnit) + begin;
@@ -511,6 +952,20 @@ public:
     }
 
 private:
+    __aicore__ inline uint32_t SelectionWorkerCount(uint64_t rowUnits) const
+    {
+        const uint32_t available = usedCubeCores_ * GetTaskRation();
+        // Fill the last round without increasing the maximum rows per AIV.
+        // This spreads the DMA load across rounds for uniform long histories.
+        if (maskMode_ == 0U && topK_ <= kNativeTopK &&
+            maxRegionLen_ >= 2U * WidePrefixWorkspace::kMaxElements &&
+            rowUnits > available) {
+            const uint64_t rounds = (rowUnits + available - 1U) / available;
+            return static_cast<uint32_t>((rowUnits + rounds - 1U) / rounds);
+        }
+        return available;
+    }
+
     __aicore__ inline uint32_t FindRequest(uint32_t token) const
     {
         // 请求前缀和单调，异常输入由 Host 校验。
@@ -622,11 +1077,27 @@ private:
     defined(ORIG_DTYPE_QUERY) && defined(DT_FLOAT16) && defined(DT_BF16) && \
     ((ORIG_DTYPE_QUERY == DT_FLOAT16) || (ORIG_DTYPE_QUERY == DT_BF16))
         terminalIdOnly_ = false;
+        if (topK_ > kSmallHeapMaxTopK && topK_ <= kNativeTopK && history > kRadixTile) {
+            const bool selected = history <= SparseTopK::kMaxElements
+                ? TryHighPrefixTopK(group, token, history, retained)
+                : TryStreamTopK<StreamTopKWorkspace::kScan>(group, token, history, retained);
+            if (selected) {
+                return;
+            }
+        }
         if (topK_ > kSmallHeapMaxTopK && topK_ <= SelectionWorkspace::kJointExtra && history > kRadixTile) {
             SelectHistoryTopKJoint(group, token, history, retained);
             return;
         }
 #endif
+        if (topK_ > kSmallHeapMaxTopK &&
+            (topK_ <= kNativeTopK || history > WidePrefixWorkspace::kMaxElements) &&
+            history > SparseTopK::kMaxElements &&
+            (topK_ <= kNativeTopK
+                ? TryStreamTopK<StreamTopKWorkspace::kScan>(group, token, history, retained)
+                : TryStreamTopK<kRadixTile>(group, token, history, retained))) {
+            return;
+        }
         // IRS owns the row-length choice between independent TopK entries.
         if (topK_ > kSmallHeapMaxTopK) {
             if (history > topK_ &&
@@ -638,7 +1109,9 @@ private:
                 SelectHistoryTopKShortRow(group, token, history, retained);
             } else if (history <= kRadixTile) {
                 SelectHistoryTopKSingleWindow(group, token, history, retained);
-            } else {
+            } else if (history <= SparseTopK::kMaxElements ||
+                       history > WidePrefixWorkspace::kMaxElements ||
+                       !TryWidePrefixTopK(group, token, history, retained)) {
                 SelectHistoryTopKMultiWindow(group, token, history, retained);
             }
         } else if (history > kRadixTile) {
@@ -773,7 +1246,7 @@ private:
     __aicore__ inline void MergeRadixCandidates(LocalTensor<uint32_t> ids, LocalTensor<uint32_t> keys,
         LocalTensor<uint32_t> rankedKeys,
         LocalTensor<uint32_t> incomingKeys, LocalTensor<uint32_t> incomingIds,
-        LocalTensor<uint32_t> mergedIds, uint32_t retained, uint32_t combined)
+        LocalTensor<uint32_t> mergedIds, uint32_t retained, uint32_t combined, bool finalWindow)
     {
         const uint32_t mergeAligned = AlignUp(combined, kRadixBlockElements);
         SetFlag<HardEvent::S_V>(EVENT_ID0);
@@ -785,16 +1258,38 @@ private:
         PipeBarrier<PIPE_V>();
         FilterRadixCandidates(ids, keys, mergeAligned);
         PipeBarrier<PIPE_V>();
-        GatherMergedCandidates(reinterpret_cast<__ubuf__ uint32_t *>(rankedKeys.GetPhyAddr()),
-            reinterpret_cast<__ubuf__ uint32_t *>(mergedIds.GetPhyAddr()),
-            reinterpret_cast<__ubuf__ uint32_t *>(ids.GetPhyAddr()),
-            reinterpret_cast<__ubuf__ uint32_t *>(keys.GetPhyAddr()),
-            reinterpret_cast<__ubuf__ uint32_t *>(orderIndices_.GetPhyAddr()),
-            reinterpret_cast<__ubuf__ uint32_t *>(incomingIds.GetPhyAddr()),
-            retained, topK_);
-        PipeBarrier<PIPE_V>();
-        CopyMergedIds(reinterpret_cast<__ubuf__ uint32_t *>(orderIndices_.GetPhyAddr()),
-            reinterpret_cast<__ubuf__ uint32_t *>(mergedIds.GetPhyAddr()), topK_);
+        if (finalWindow) {
+            // The last merge prepares the final ID sort in one pass. The incoming
+            // buffers become dead after this gather, so they can hold Sort scratch.
+            GatherMergedCandidates<true>(reinterpret_cast<__ubuf__ uint32_t *>(rankedKeys.GetPhyAddr()),
+                reinterpret_cast<__ubuf__ uint32_t *>(mergedIds.GetPhyAddr()),
+                reinterpret_cast<__ubuf__ uint32_t *>(ids.GetPhyAddr()),
+                reinterpret_cast<__ubuf__ uint32_t *>(keys.GetPhyAddr()),
+                reinterpret_cast<__ubuf__ uint32_t *>(orderIndices_.GetPhyAddr()),
+                reinterpret_cast<__ubuf__ uint32_t *>(incomingIds.GetPhyAddr()),
+                retained, topK_);
+            PipeBarrier<PIPE_V>();
+            static_assert(SelectionWorkspace::kMerge - SelectionWorkspace::kRetained >=
+                kMaxTopK * kPairElements * sizeof(float));
+            const uint32_t aligned = Align32(topK_);
+            Sort<float, true>(merge_, orderValues_, mergedIds, retained_, aligned / 32U);
+            PipeBarrier<PIPE_V>();
+            ExtractAscendingIds(
+                reinterpret_cast<__ubuf__ uint32_t *>(orderIndices_.GetPhyAddr()),
+                reinterpret_cast<__ubuf__ uint32_t *>(merge_.GetPhyAddr()), topK_);
+            prefixIdsReady_ = true;
+        } else {
+            GatherMergedCandidates(reinterpret_cast<__ubuf__ uint32_t *>(rankedKeys.GetPhyAddr()),
+                reinterpret_cast<__ubuf__ uint32_t *>(mergedIds.GetPhyAddr()),
+                reinterpret_cast<__ubuf__ uint32_t *>(ids.GetPhyAddr()),
+                reinterpret_cast<__ubuf__ uint32_t *>(keys.GetPhyAddr()),
+                reinterpret_cast<__ubuf__ uint32_t *>(orderIndices_.GetPhyAddr()),
+                reinterpret_cast<__ubuf__ uint32_t *>(incomingIds.GetPhyAddr()),
+                retained, topK_);
+            PipeBarrier<PIPE_V>();
+            CopyMergedIds(reinterpret_cast<__ubuf__ uint32_t *>(orderIndices_.GetPhyAddr()),
+                reinterpret_cast<__ubuf__ uint32_t *>(mergedIds.GetPhyAddr()), topK_);
+        }
         SetFlag<HardEvent::V_S>(EVENT_ID0);
         WaitFlag<HardEvent::V_S>(EVENT_ID0);
         // 所有旧映射读取完成后回写，同分候选保持块间编号升序。
@@ -992,6 +1487,198 @@ private:
         DrainScoreHeap(retained);
     }
 
+    __aicore__ inline void LoadStreamTile(LocalTensor<float> tile, uint64_t row, uint32_t count)
+    {
+        SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
+        WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
+        DataCopyExtParams cp{1U, count * static_cast<uint32_t>(sizeof(float)), 0U, 0U, 0U};
+        DataCopyPadExtParams<float> pad{false, 0U, 0U, 0.0f};
+        DataCopyPad(tile, scores_[row], cp, pad);
+        SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
+        WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
+    }
+
+    __aicore__ inline void QueueStreamTile(LocalTensor<float> tile, uint64_t row, uint32_t count, int32_t event)
+    {
+        DataCopyExtParams cp{1U, count * static_cast<uint32_t>(sizeof(float)), 0U, 0U, 0U};
+        DataCopyPadExtParams<float> pad{false, 0U, 0U, 0.0f};
+        DataCopyPad(tile, scores_[row], cp, pad);
+        SetFlag<HardEvent::MTE2_V>(event);
+    }
+
+    template <uint32_t Scan>
+    __aicore__ inline bool TryStreamTopK(uint32_t group, uint32_t token,
+        uint32_t history, uint32_t &retained)
+    {
+        using WS = StreamTopKWorkspace;
+        using Offsets = SparseTopK::DefaultHighPrefixWorkspace;
+        auto base = ub_.Get<uint8_t>();
+        auto keys = reinterpret_cast<__ubuf__ uint32_t *>(base.GetPhyAddr());
+        auto ids = reinterpret_cast<__ubuf__ uint32_t *>(base[WS::kIds].GetPhyAddr());
+        auto tile = base[WS::kTile].ReinterpretCast<float>();
+        auto raw = reinterpret_cast<__ubuf__ uint32_t *>(tile.GetPhyAddr());
+        auto h = base[WS::kHistogram].ReinterpretCast<uint32_t>();
+        auto hist = reinterpret_cast<__ubuf__ uint32_t *>(h.GetPhyAddr());
+        auto rank = hist + Offsets::kRankOffset;
+        auto output = reinterpret_cast<__ubuf__ uint32_t *>(orderIndices_.GetPhyAddr());
+        const uint64_t row = ScoreOffset(group, token);
+        LoadStreamTile(tile, row, WS::kSeed);
+        SparseTopK::PrepareFp32Keys(raw, WS::kSeed, WS::kSeed, kInvalidScore);
+        auto b0 = hist + Offsets::kBucket0Offset;
+        auto b1 = hist + Offsets::kBucket1Offset;
+        auto b2 = hist + Offsets::kBucket2Offset;
+        FindWideHighPrefix(hist, raw, b0, b1, b2, rank, WS::kSeed / kRadixBlockElements,
+            WS::kSeed - topK_ + 1U);
+        SetFlag<HardEvent::V_S>(EVENT_ID0);
+        WaitFlag<HardEvent::V_S>(EVENT_ID0);
+        uint32_t key = (h.GetValue(Offsets::kBucket0Offset) << SparseTopK::kHighByteShift) |
+            (h.GetValue(Offsets::kBucket1Offset) << SparseTopK::kSecondByteShift);
+        if (key == 0U) return false;
+        const uint32_t seedCount = topK_ + h.GetValue(Offsets::kRankOffset) - 1U;
+        bool uniform = false;
+        if (seedCount == WS::kSeed) {
+            auto stage = tile.ReinterpretCast<uint32_t>();
+            const uint32_t seedKey = stage.GetValue(0U);
+            DetectStreamUniformSeed(raw, hist + Offsets::kCountOffset, WS::kSeed, seedKey);
+            SetFlag<HardEvent::V_S>(EVENT_ID0);
+            WaitFlag<HardEvent::V_S>(EVENT_ID0);
+            uniform = h.GetValue(Offsets::kCountOffset) == 0U;
+            if (uniform) {
+                key = seedKey;
+                InitUniformStream(keys, ids, topK_, key);
+            }
+        }
+        if (!uniform) {
+            CompactWideHighPrefix(ids, raw, b0, b1, hist + Offsets::kCountOffset, WS::kSeed);
+            PipeBarrier<PIPE_V>();
+            GatherStreamCandidates<false,false>(keys, ids, raw, nullptr, ids, seedCount, 0U);
+            const uint32_t padded = AlignUp(seedCount, SparseTopK::kKeyLanes);
+            const uint32_t seedAligned = AlignUp(padded, kRadixBlockElements);
+            if (seedAligned != padded) {
+                Duplicate(base[padded * sizeof(uint32_t)].ReinterpretCast<uint32_t>(), 0U, seedAligned - padded);
+            }
+            RefineStreamSeed(keys, ids, output, hist, seedCount, seedAligned, topK_);
+            SetFlag<HardEvent::V_S>(EVENT_ID0);
+            WaitFlag<HardEvent::V_S>(EVENT_ID0);
+            key = h.GetValue(Offsets::kRankOffset);
+        }
+        uint32_t size = AlignUp(topK_, SparseTopK::kKeyLanes);
+        auto tiles = tile;
+        uint32_t stage = 0U;
+        SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
+        WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
+        QueueStreamTile(tiles, row + WS::kSeed, Min(history - WS::kSeed, Scan), EVENT_ID0);
+        for (uint32_t begin = WS::kSeed; begin < history; begin += Scan) {
+            const uint32_t count = Min(history - begin, Scan);
+            WaitFlag<HardEvent::MTE2_V>(stage == 0U ? EVENT_ID0 : EVENT_ID1);
+            const uint32_t next = begin + count;
+            if (next < history) {
+                QueueStreamTile(tiles[(1U - stage) * Scan], row + next,
+                    Min(history - next, Scan), stage == 0U ? EVENT_ID1 : EVENT_ID0);
+            }
+            if (size + AlignUp(count, SparseTopK::kKeyLanes) > WS::kCapacity ||
+                (topK_ <= kNativeTopK && history >= 2U * WidePrefixWorkspace::kMaxElements &&
+                 size > topK_ + WS::kRefreshSlack)) {
+                const uint32_t aligned = AlignUp(size, kRadixBlockElements);
+                if (aligned != size)
+                    Duplicate(base[size * sizeof(uint32_t)].ReinterpretCast<uint32_t>(), 0U, aligned - size);
+                RankStreamKeys<false>(keys, hist, nullptr, nullptr, size, aligned, topK_);
+                PipeBarrier<PIPE_V>();
+                EmitStreamSeed(output, keys, rank, size, topK_);
+                PipeBarrier<PIPE_V>();
+                GatherStreamCandidates<false,true>(keys, ids, keys, ids, output, topK_, 0U);
+                SetFlag<HardEvent::V_S>(EVENT_ID0);
+                WaitFlag<HardEvent::V_S>(EVENT_ID0);
+                key = h.GetValue(Offsets::kRankOffset);
+                size = AlignUp(topK_, SparseTopK::kKeyLanes);
+            }
+            auto chunk = reinterpret_cast<__ubuf__ uint32_t *>(tiles[stage*Scan].GetPhyAddr());
+            if (uniform) {
+                AppendUniformStreamCandidates<Scan>(keys + size, ids + size, chunk, ids + size,
+                    hist + Offsets::kCountOffset, count, begin, DecodeRadixKey(key));
+            } else if (history >= 4U * WidePrefixWorkspace::kMaxElements &&
+                       (key & SparseTopK::kKeySignBit) != 0U) {
+                AppendStreamCandidates<Scan, true>(keys + size, ids + size, chunk, ids + size,
+                    hist + Offsets::kCountOffset, count, begin, DecodeRadixKey(key));
+            } else {
+                AppendStreamCandidates<Scan, false>(keys + size, ids + size, chunk, ids + size,
+                    hist + Offsets::kCountOffset, count, begin, DecodeRadixKey(key));
+            }
+            SetFlag<HardEvent::V_S>(EVENT_ID0);
+            WaitFlag<HardEvent::V_S>(EVENT_ID0);
+            const uint32_t accepted = h.GetValue(Offsets::kCountOffset) / sizeof(uint32_t);
+            size += AlignUp(accepted, SparseTopK::kKeyLanes);
+            uniform = uniform && accepted == 0U;
+            stage = 1U - stage;
+        }
+        const uint32_t aligned = AlignUp(size, kRadixBlockElements);
+        if (aligned != size) {
+            Duplicate(base[size * sizeof(uint32_t)].ReinterpretCast<uint32_t>(), 0U, aligned - size);
+        }
+        if (size == AlignUp(topK_, SparseTopK::kKeyLanes)) {
+            CopyMergedIds(output, ids, topK_);
+        } else {
+            RankStreamKeys<true>(keys, hist, ids, output, size, aligned, topK_);
+        }
+        retained = topK_;
+        prefixIdsReady_ = true;
+        return true;
+    }
+
+    __aicore__ inline bool TryWidePrefixTopK(uint32_t group, uint32_t token,
+        uint32_t history, uint32_t &retained)
+    {
+        using Offsets = SparseTopK::DefaultHighPrefixWorkspace;
+        auto base = ub_.Get<uint8_t>();
+        auto keys = base.ReinterpretCast<uint32_t>();
+        auto positions = base[WidePrefixWorkspace::kPositions].ReinterpretCast<uint32_t>();
+        auto hist = base[WidePrefixWorkspace::kHistogram].ReinterpretCast<uint32_t>();
+        const uint32_t aligned = AlignUp(history, kRadixBlockElements);
+        SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
+        WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
+        DataCopyExtParams copy{1U, static_cast<uint32_t>(history * sizeof(float)), 0U, 0U, 0U};
+        DataCopyPadExtParams<float> pad{false, 0U, 0U, 0.0F};
+        DataCopyPad(keys.ReinterpretCast<float>(), scores_[ScoreOffset(group, token)], copy, pad);
+        SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
+        WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
+        auto input = reinterpret_cast<__ubuf__ uint32_t *>(keys.GetPhyAddr());
+        auto mapping = reinterpret_cast<__ubuf__ uint32_t *>(positions.GetPhyAddr());
+        auto histogram = reinterpret_cast<__ubuf__ uint32_t *>(hist.GetPhyAddr());
+        auto b0 = histogram + Offsets::kBucket0Offset;
+        auto b1 = histogram + Offsets::kBucket1Offset;
+        auto b2 = histogram + Offsets::kBucket2Offset;
+        auto b3 = histogram + Offsets::kBucket3Offset;
+        auto rank = histogram + Offsets::kRankOffset;
+        auto countOut = histogram + Offsets::kCountOffset;
+        SparseTopK::PrepareFp32Keys(input, history, aligned, kInvalidScore);
+        FindWideHighPrefix(histogram, input, b0, b1, b2, rank, aligned / kRadixBlockElements,
+            aligned - topK_ + 1U);
+        SetFlag<HardEvent::V_S>(EVENT_ID0);
+        WaitFlag<HardEvent::V_S>(EVENT_ID0);
+        // After subtracting lower bins, rank - 1 is the number of extra prefix candidates.
+        const uint32_t compactCount = topK_ + hist.GetValue(Offsets::kRankOffset) - 1U;
+        auto output = reinterpret_cast<__ubuf__ uint32_t *>(orderIndices_.GetPhyAddr());
+        if (compactCount > WidePrefixWorkspace::kMaxPositions) {
+            // Key zero marks invalid entries. Valid scores are greater than kInvalidScore,
+            // whose sortable key has a nonzero high halfword.
+            if ((hist.GetValue(Offsets::kBucket0Offset) | hist.GetValue(Offsets::kBucket1Offset)) == 0U) {
+                Duplicate(orderIndices_, UINT32_MAX, topK_);
+                PipeBarrier<PIPE_V>();
+                EmitWideValidIds(output, input, history);
+            } else {
+                FinishDenseWidePrefix(input, histogram, b0, b1, b2, b3, rank, output,
+                    history, aligned, topK_);
+            }
+        } else {
+            CompactWideHighPrefix(mapping, input, b0, b1, countOut, aligned);
+            SparseTopK::Detail::SelectLowSuffixVF(input, mapping, histogram, b0, b1, b2, b3, rank,
+                output, compactCount, AlignUp(compactCount, kRadixBlockElements), topK_);
+        }
+        retained = topK_;
+        prefixIdsReady_ = true;
+        return true;
+    }
+
     __aicore__ inline bool TryHighPrefixTopK(uint32_t group, uint32_t token,
         uint32_t history, uint32_t &retained)
     {
@@ -1020,15 +1707,18 @@ private:
     __aicore__ inline void SelectHistoryTopKShortRow(uint32_t group, uint32_t token,
         uint32_t history, uint32_t &retained)
     {
-        auto ids = sortTmp_.ReinterpretCast<uint32_t>();
-        auto keys = merge_.ReinterpretCast<uint32_t>();
-        auto rankedKeys = orderValues_.ReinterpretCast<uint32_t>();
-        auto incomingKeys = retained_.ReinterpretCast<uint32_t>();
-        auto incomingIds = incomingKeys[kMaxTopK];
-        PrepareIncomingRadixCandidates(ScoreOffset(group, token), 0U, history,
-            ids, keys, incomingKeys, incomingIds, retained);
-        AppendRadixCandidates(rankedKeys, incomingKeys, incomingIds, 0U, retained);
-        rankedIdsReady_ = true;
+        auto raw = merge_.ReinterpretCast<float>();
+        DataCopyExtParams copy{1U, history * static_cast<uint32_t>(sizeof(float)), 0U, 0U, 0U};
+        DataCopyPadExtParams<float> pad{false, 0U, 0U, 0.0F};
+        DataCopyPad(raw, scores_[ScoreOffset(group, token)], copy, pad);
+        Duplicate(orderIndices_, UINT32_MAX, topK_);
+        SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
+        WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
+        PipeBarrier<PIPE_V>();
+        CompactUnderKValidIds(reinterpret_cast<__ubuf__ uint32_t *>(orderIndices_.GetPhyAddr()),
+            reinterpret_cast<__ubuf__ float *>(raw.GetPhyAddr()), history);
+        retained = topK_;
+        prefixIdsReady_ = true;
     }
 
     // Select one window directly; no window-candidate merge is needed.
@@ -1067,18 +1757,12 @@ private:
         LocalTensor<uint32_t> incomingKeys = retained_.ReinterpretCast<uint32_t>();
         LocalTensor<uint32_t> incomingIds = incomingKeys[kMaxTopK];
         LocalTensor<uint32_t> mergedIds = ids[kMaxTopK];
-        retained = 0U;
-        uint32_t firstPendingWindow = 0U;
-#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510) && \
-    defined(ORIG_DTYPE_QUERY) && defined(DT_FLOAT8_E4M3FN) && (ORIG_DTYPE_QUERY == DT_FLOAT8_E4M3FN)
-        if (topK_ == kNativeTopK && history > topK_) {
-            // Finish reading the first window before the next MTE2 overwrites it.
-            PrepareIncomingRadixCandidates(rowOffset, 0U, history, ids, keys,
-                rankedKeys, orderIndices_, retained);
-            firstPendingWindow = kRadixTile;
-        }
-#endif
-        for (uint32_t start = firstPendingWindow; start < history; start += kRadixTile) {
+        static_assert(kMaxTopK <= kRadixTile);
+        // Multi-window selection always has a complete first tile. Gather it
+        // directly into the retained pair arrays before reusing the input tile.
+        PrepareIncomingRadixCandidates(rowOffset, 0U, history, ids, keys,
+            rankedKeys, orderIndices_, retained);
+        for (uint32_t start = kRadixTile; start < history; start += kRadixTile) {
             uint32_t candidateCount;
             PrepareIncomingRadixCandidates(rowOffset, start, history, ids, keys,
                 incomingKeys, incomingIds, candidateCount);
@@ -1090,7 +1774,7 @@ private:
                 continue;
             }
             MergeRadixCandidates(ids, keys, rankedKeys, incomingKeys, incomingIds,
-                mergedIds, retained, combined);
+                mergedIds, retained, combined, start + Min(kRadixTile, history - start) == history);
             retained = topK_;
         }
         rankedIdsReady_ = true;
@@ -1431,34 +2115,6 @@ __aicore__ inline void Selector::PrepareJointIdsSort(uint32_t retained, uint32_t
 
 // SPDX-License-Identifier: LicenseRef-CANN-Open-Software-License-Agreement-2.0
 // Shares Selector state and general selection primitives.
-__simd_vf__ void CompactUnderKValidIds(__ubuf__ uint32_t *outputIds,
-    __ubuf__ float *scores, uint32_t history)
-{
-    Reg::MaskReg all = Reg::CreateMask<uint32_t, Reg::MaskPattern::ALL>();
-    Reg::RegTensor<float> threshold;
-    Reg::RegTensor<int32_t> limit;
-    Reg::Duplicate(threshold, kInvalidScore);
-    Reg::Duplicate(limit, static_cast<int32_t>(history));
-    Reg::ClearSpr<AscendC::SpecialPurposeReg::AR>();
-    Reg::UnalignRegForStore alignIds;
-    for (uint32_t offset = 0U; offset < history; offset += 64U) {
-        Reg::RegTensor<float> values;
-        Reg::RegTensor<int32_t> positions;
-        Reg::RegTensor<uint32_t> packedIds;
-        Reg::MaskReg inRange;
-        Reg::MaskReg scoreValid;
-        Reg::MaskReg keep;
-        Reg::LoadAlign<float>(values, scores + offset);
-        Reg::Arange(positions, static_cast<int32_t>(offset));
-        Reg::Compare<int32_t, CMPMODE::LT>(inRange, positions, limit, all);
-        Reg::Compare<float, CMPMODE::GT>(scoreValid, values, threshold, all);
-        Reg::And(keep, inRange, scoreValid, all);
-        Reg::Squeeze<uint32_t, Reg::GatherMaskMode::STORE_REG>(packedIds,
-            reinterpret_cast<Reg::RegTensor<uint32_t> &>(positions), keep);
-        Reg::StoreUnAlign<uint32_t, Reg::PostLiteral::POST_MODE_UPDATE>(outputIds, packedIds, alignIds);
-    }
-    Reg::StoreUnAlignPost(outputIds, alignIds);
-}
 
 struct IdCompactBatchPolicy {
     static constexpr uint32_t kUnderKBatchCapacity = 4U;
@@ -1482,12 +2138,6 @@ struct IdCompactBatchPolicy {
             selector.tokens_ == 0U || selector.usedCubeCores_ == 0U) {
             return;
         }
-        // 每个 AIV 独占行条带，使用原始工作核编号。
-        const uint32_t workerCount = selector.usedCubeCores_ * GetTaskRation();
-        const uint32_t worker = GetBlockIdx();
-        if (worker >= workerCount) {
-            return;
-        }
         const uint64_t rows = static_cast<uint64_t>(selector.groups_) * selector.tokens_;
         // 相邻短行共享搬运单元时，由同一 AIV 写入以避免竞争。
         uint32_t rowsPerUnit = 1U;
@@ -1495,6 +2145,11 @@ struct IdCompactBatchPolicy {
             ++rowsPerUnit;
         }
         const uint64_t rowUnits = (rows + rowsPerUnit - 1U) / rowsPerUnit;
+        const uint32_t workerCount = selector.SelectionWorkerCount(rowUnits);
+        const uint32_t worker = GetBlockIdx();
+        if (worker >= workerCount) {
+            return;
+        }
         const uint64_t ownedUnits = worker < rowUnits
             ? 1U + (rowUnits - 1U - worker) / workerCount : 0U;
         const uint32_t savedRequest = selector.cachedRequest_;

@@ -10,8 +10,10 @@
 #define INDEXER_REGION_SCORE_TILING_KEY_PAGED_MASK0_TOPK 1
 #define INDEXER_REGION_SCORE_TILING_KEY_CONTINUOUS_MASK3_TOPK 12
 #define INDEXER_REGION_SCORE_TILING_KEY_PAGED_MASK3_TOPK 13
-#define INDEXER_REGION_SCORE_TILING_KEY_CONTINUOUS_MASK3_H4_TAIL_TOPK 140ULL
-#define INDEXER_REGION_SCORE_TILING_KEY_PAGED_MASK3_H4_TAIL_TOPK 141ULL
+#define INDEXER_REGION_SCORE_TILING_KEY_PAGED_MASK0_QUERY_RESIDENT 257ULL
+#define INDEXER_REGION_SCORE_TILING_KEY_PAGED_MASK0_ADAPTIVE_RESIDENT 513ULL
+#define INDEXER_REGION_SCORE_TILING_KEY_PAGED_MASK3_QUERY_RESIDENT 269ULL
+#define INDEXER_REGION_SCORE_TILING_KEY_PAGED_MASK3_ADAPTIVE_RESIDENT 525ULL
 
 namespace IndexerRegionScore {
 constexpr uint32_t SCORE_PLAN_LINE_BYTES = 128U;
@@ -52,14 +54,24 @@ inline constexpr uint32_t kSelectionRegionIdOrder = 1U << 16U;
 
 // 位 [1:0] 为缓存模式：0 连续、1 分页，2/3 保留。
 // 位 [5:2] 为 maskMode 原值，预留 0..9，目前支持 0/3。
-// 位 [6] 保留。
-// 位 [7] 启用逻辑 R 尾块下完整 H4 tile 的批量归约。
-// TopK 始终执行；位 [63:8] 必须为零。
+// 位 [7:6] 保留。
+// 位 [8] 为分页短 Q 驻留流水。
+// 位 [9] 为分页自适应驻留流水，设备根据实际请求决定驻留策略。
+// TopK 始终执行；位 [63:10] 必须为零。
 // TopK 数量、排序/对齐标志和权重类型仍保存在 POD 中。
 constexpr uint32_t TILING_KEY_CACHE_SHIFT = 0U;
 constexpr uint32_t TILING_KEY_CACHE_WIDTH = 2U;
 constexpr uint32_t TILING_KEY_MASK_SHIFT = TILING_KEY_CACHE_SHIFT + TILING_KEY_CACHE_WIDTH;
-constexpr uint64_t TILING_KEY_H4_TAIL = 1ULL << 7U;
+constexpr uint64_t TILING_KEY_QUERY_RESIDENT = 1ULL << 8U;
+constexpr uint64_t TILING_KEY_ADAPTIVE_RESIDENT = 1ULL << 9U;
+constexpr uint32_t FP8_RESIDENT_QUERY_TILE_ROWS = 32U;
+constexpr uint32_t FP8_RESIDENT_KEY_MACRO_COLUMNS = 512U;
+constexpr uint32_t FP8_RESIDENT_KEY_MICRO_COLUMNS = 128U;
+constexpr uint32_t FP8_RESIDENT_MAX_REQUESTS = 64U;
+constexpr uint32_t FP8_RESIDENT_QUERY_BAND_TILES = 4U;
+// Each resident K macro contains 128 KiB for FP8 and native16 alike.
+// No-mask Auto amortizes its planning only with at least 2 MiB of K per request.
+constexpr uint32_t RESIDENT_MASK0_AUTO_MIN_KEY_MACROS = 16U;
 // 调用方编码前校验模式；不得截断保留值或将 maskMode 折叠为布尔值，以免误选其他策略。
 inline constexpr uint64_t MakeTilingKey(uint32_t cacheMode, uint32_t maskMode)
 {
@@ -72,6 +84,15 @@ static_assert(MakeTilingKey(0U, 0U) == INDEXER_REGION_SCORE_TILING_KEY_CONTINUOU
               MakeTilingKey(0U, 3U) == INDEXER_REGION_SCORE_TILING_KEY_CONTINUOUS_MASK3_TOPK &&
               MakeTilingKey(1U, 3U) == INDEXER_REGION_SCORE_TILING_KEY_PAGED_MASK3_TOPK,
               "tiling-key macros must match the shared encoder");
+static_assert((MakeTilingKey(1U, 0U) | TILING_KEY_QUERY_RESIDENT) ==
+              INDEXER_REGION_SCORE_TILING_KEY_PAGED_MASK0_QUERY_RESIDENT &&
+              (MakeTilingKey(1U, 0U) | TILING_KEY_ADAPTIVE_RESIDENT) ==
+              INDEXER_REGION_SCORE_TILING_KEY_PAGED_MASK0_ADAPTIVE_RESIDENT &&
+              (MakeTilingKey(1U, 3U) | TILING_KEY_QUERY_RESIDENT) ==
+              INDEXER_REGION_SCORE_TILING_KEY_PAGED_MASK3_QUERY_RESIDENT &&
+              (MakeTilingKey(1U, 3U) | TILING_KEY_ADAPTIVE_RESIDENT) ==
+              INDEXER_REGION_SCORE_TILING_KEY_PAGED_MASK3_ADAPTIVE_RESIDENT,
+              "resident keys must preserve the paged causal layout");
 
 // 因果计划协议有固定开销；Host 工作区计算与设备执行共用此门限以保持 mailbox 决策一致。
 // 非跳过结果环在 48 个完整 NR=128 tile 内稳定；从第 49 个起启用流式因果计划和后缀跳过。
@@ -146,6 +167,7 @@ static_assert(sizeof(RegionScoreTilingData) == 168, "update every tiling-data pa
 namespace IndexerRegionScorePaged {
 constexpr uint64_t PAGE_LOAD_ALIGNED = 0U;
 constexpr uint64_t PAGE_LOAD_WITH_OFFSET = 1U;
+enum class ScoreSchedule : uint32_t { Auto = 0U, Rotate = 1U };
 // Host 与设备端共用此 POD，所有步长均以元素计。
 struct alignas(8) PagedTilingData {
     uint32_t totalTokens;
@@ -190,12 +212,13 @@ struct alignas(8) PagedTilingData {
     uint32_t batchTokens;
     uint32_t batchBegin;
     uint32_t batchCount;
-    uint32_t batchReserved;
+    ScoreSchedule scoreSchedule; // Host may select rotation directly; Auto selects residency on device.
     uint64_t scorePoolOffset; // bytes relative to the kernel workspace pointer
 };
 static_assert(offsetof(PagedTilingData, pageLoadMode) == 160, "page-load ABI offset");
 static_assert(offsetof(PagedTilingData, regionSize) == 168, "region-size ABI offset");
 static_assert(offsetof(PagedTilingData, selectionConfig) == 172, "selection ABI offset");
+static_assert(offsetof(PagedTilingData, scoreSchedule) == 188, "score-schedule ABI offset");
 static_assert(sizeof(PagedTilingData) % 8 == 0, "paged tiling must be naturally aligned");
 static_assert(offsetof(PagedTilingData, keyPagesPerMacro) == 52, "key-pages ABI offset");
 static_assert(sizeof(PagedTilingData) == 200, "update every paged tiling-data packer");

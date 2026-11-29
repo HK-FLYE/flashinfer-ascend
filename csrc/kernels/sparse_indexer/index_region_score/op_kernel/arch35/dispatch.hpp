@@ -69,7 +69,7 @@ __aicore__ inline bool IsUniformRequestGrid(const DispatchShape &t, GM_ADDR cu, 
     return false;
 }
 
-template <typename CacheStrategy, typename MaskStrategy, typename SelectionStrategy, bool ALLOW_H4_TAIL = false>
+template <typename CacheStrategy, typename MaskStrategy, typename SelectionStrategy>
 __aicore__ inline void RunWithStrategies(GM_ADDR query, GM_ADDR weights, GM_ADDR keySummary,
     GM_ADDR actualKvLengths, GM_ADDR pagedKeySummary, GM_ADDR blockTable, GM_ADDR cuSeqLens,
     GM_ADDR output, GM_ADDR selectedRegionIds, GM_ADDR workspace, GM_ADDR tiling,
@@ -115,7 +115,7 @@ __aicore__ inline void RunWithStrategies(GM_ADDR query, GM_ADDR weights, GM_ADDR
             schedule, planCu, actualKvLengths, IndexerRegionScoreWeighted::ScoreQueryBand(schedule), prefix);
     }
     if (direct) {
-        RunGridWithStrategies<CacheStrategy, MaskStrategy, SelectionStrategy, ALLOW_H4_TAIL>(
+        RunGridWithStrategies<CacheStrategy, MaskStrategy, SelectionStrategy>(
             query, weights, keySummary, actualKvLengths, pagedKeySummary, blockTable,
             cuSeqLens, output, selectedRegionIds, workspace, tiling, pipe);
         return;
@@ -124,11 +124,11 @@ __aicore__ inline void RunWithStrategies(GM_ADDR query, GM_ADDR weights, GM_ADDR
         IndexerRegionScoreWeighted::RightDownCausalMaskStrategy,
         IndexerRegionScoreWeighted::NoMaskStrategy>::type;
     if ASCEND_IS_AIC {
-        IndexerRegionScoreWeighted::RunCubeWithStrategies<CacheStrategy, WeightedMask, SelectionStrategy, ALLOW_H4_TAIL>(
+        IndexerRegionScoreWeighted::RunCubeWithStrategies<CacheStrategy, WeightedMask, SelectionStrategy>(
             query, weights, keySummary, actualKvLengths, pagedKeySummary, blockTable,
             cuSeqLens, output, selectedRegionIds, workspace, tiling, pipe);
     } else {
-        IndexerRegionScoreWeighted::RunVectorWithStrategies<CacheStrategy, WeightedMask, SelectionStrategy, ALLOW_H4_TAIL>(
+        IndexerRegionScoreWeighted::RunVectorWithStrategies<CacheStrategy, WeightedMask, SelectionStrategy>(
             query, weights, keySummary, actualKvLengths, pagedKeySummary, blockTable,
             cuSeqLens, output, selectedRegionIds, workspace, tiling, pipe);
     }

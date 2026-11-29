@@ -332,12 +332,12 @@ struct CausalH4BatchPolicy {
     static constexpr bool ENABLED = false;
 };
 
-template <bool PARTIAL_PAGES>
-struct CausalH4BatchPolicy<ScalarPagedKeyResidentBringup<PARTIAL_PAGES>> {
+template <bool PARTIAL_PAGES, bool PAIR_PAGES, bool STRIDED>
+struct CausalH4BatchPolicy<ScalarPagedKeyResidentBringup<PARTIAL_PAGES, PAIR_PAGES, STRIDED>> {
     static constexpr bool ENABLED = kQkElementBytes == 1U;
 };
 
-template <typename KeyAdapter, bool QUERY_RESIDENT, bool ALLOW_H4_TAIL = false>
+template <typename KeyAdapter, bool QUERY_RESIDENT>
 class KeyResidentCompute final {
     using ComputePolicy = IndexerRegionScore::Block::ComputeStagePolicy<KeyAdapter, QUERY_RESIDENT>;
     using MmadBlock = IndexerRegionScore::Block::StageType<IndexerRegionScore::Block::Stage::Mmad, ComputePolicy>;
@@ -834,7 +834,14 @@ private:
         uint32_t queryMacrosPerGroup, uint64_t flatQueryMacros,
         uint32_t coreKBegin, uint32_t coreKEnd, uint32_t firstKeyMacroIndex, uint32_t &streamLoop)
     {
-        const bool residentQueries = QUERY_RESIDENT && flatQueryMacros <= PAGED_PIPE_SLOTS && coreKBegin < coreKEnd;
+        // Short native16 Q ranges fit the existing two slots. Reuse them when
+        // more than one K macro consumes the range, without changing its owner.
+        const bool reuseNative16 = sizeof(QkInputType) == 2U &&
+            tiling_.proxyDim == PAGED_D && Heads() == PAGED_H && tiling_.groups == 1U &&
+            tiling_.totalTokens <= static_cast<uint64_t>(tiling_.numRequests) * PAGED_MQ_MAX &&
+            coreKEnd - coreKBegin > PAGED_K_MACRO;
+        const bool residentQueries = (QUERY_RESIDENT || reuseNative16) &&
+            flatQueryMacros <= PAGED_PIPE_SLOTS && coreKBegin < coreKEnd;
         if (residentQueries) {
             for (uint64_t flatQ = 0U; flatQ < flatQueryMacros; ++flatQ) {
                 GatherFlatQueryMacro(flatQ, queryMacrosPerGroup, qBegin, qEnd);
@@ -1422,7 +1429,7 @@ private:
                 IndexerRegionScoreVector::H4_NEG_INF_BITS,
                 localScoreCount * PAGED_NR);
         }
-        ReduceCausalFullTile(accSlot, mmSlot, localScoreCount, tileBegin,
+        ReduceCausalFullTile(accSlot, mmSlot, tileBegin,
                              fullyVisible, fullyMasked);
         StoreGroupFusedRows(
             qStart, groupStart, groupCount,
@@ -1461,43 +1468,24 @@ private:
 
     __aicore__ inline void ReduceCausalFullTile(
         LocalTensor<float> accSlot, LocalTensor<float> mmSlot,
-        uint32_t localQCount, int32_t tileBegin,
-        bool fullyVisible, bool fullyMasked)
+        int32_t tileBegin, bool fullyVisible, bool fullyMasked)
     {
-        if constexpr (ALLOW_H4_TAIL) {
-            if (fullyVisible) {
-                ReduceFullRows(accSlot, mmSlot);
-                return;
-            }
-        }
         if (fullyVisible) {
-            if constexpr (CausalH4BatchPolicy<KeyAdapter>::ENABLED) {
-                // This tile has a complete 128-column UB row even when logical R has a tail.
-                ReduceFullRows(accSlot, mmSlot);
-                return;
-            } else if ((tiling_.seqK % PAGED_NR) == 0U) {
-                ReduceFullRows(accSlot, mmSlot);
-                return;
-            }
+            ReduceFullRows(accSlot, mmSlot);
+            return;
         }
         if (fullyMasked) {
             return;
         }
-        if (!fullyVisible) {
-            SetFlag<HardEvent::S_V>(scalarToVector_);
-            WaitFlag<HardEvent::S_V>(scalarToVector_);
-            IndexerRegionScoreVector::WeightedReduceH4MaskedRowsVF<
-                2U, PAGED_H4_WEIGHT_ROW_STRIDE>(
-                accSlot, mmSlot, weightUb_, 0U, PAGED_NR, PAGED_NR,
-                visibleUb_, tileBegin);
-            // Scalar may replace visible lengths for the next Q macro only after the VF reads them.
-            SetFlag<HardEvent::V_S>(vectorToScalar_);
-            WaitFlag<HardEvent::V_S>(vectorToScalar_);
-            return;
-        }
-        IndexerRegionScoreVector::WeightedReduceTileVF<false>(
-            accSlot, mmSlot, weightUb_, visibleUb_, localQCount, PAGED_H,
-            PAGED_H4_WEIGHT_ROW_STRIDE, PAGED_NR, tileBegin);
+        SetFlag<HardEvent::S_V>(scalarToVector_);
+        WaitFlag<HardEvent::S_V>(scalarToVector_);
+        IndexerRegionScoreVector::WeightedReduceH4MaskedRowsVF<
+            2U, PAGED_H4_WEIGHT_ROW_STRIDE>(
+            accSlot, mmSlot, weightUb_, 0U, PAGED_NR, PAGED_NR,
+            visibleUb_, tileBegin);
+        // Scalar may replace visible lengths for the next Q macro only after the VF reads them.
+        SetFlag<HardEvent::V_S>(vectorToScalar_);
+        WaitFlag<HardEvent::V_S>(vectorToScalar_);
     }
 
     __aicore__ inline void StoreCausalFullTile(
@@ -1523,7 +1511,7 @@ private:
                       localQCount * PAGED_NR);
         }
         RegionScoreSyncPolicy::AivWaitCubeDone(resultSlot);
-        ReduceCausalFullTile(accSlot, mmSlot, localQCount, tileBegin,
+        ReduceCausalFullTile(accSlot, mmSlot, tileBegin,
                              fullyVisible, fullyMasked);
         StoreRows(group, qStart + localQStart, kStart, kCount,
                   localQCount, PAGED_NR, accSlot);
@@ -1936,8 +1924,7 @@ __aicore__ inline void RunBoundedScoreBatches(
 }
 
 // 策略模式在编译期绑定行为，执行器管理资源生命周期。
-template <typename CacheStrategy, typename MaskStrategy, typename SelectionStrategy, bool QUERY_RESIDENT = false,
-          bool ALLOW_H4_TAIL = false>
+template <typename CacheStrategy, typename MaskStrategy, typename SelectionStrategy, bool QUERY_RESIDENT = false>
 class RegionScoreRunner final {
 public:
     __aicore__ inline void Run(GM_ADDR query, GM_ADDR weights, GM_ADDR keySummary,
@@ -1947,13 +1934,13 @@ public:
     {
         if (tiling.batchTokens != 0U) {
             RunBoundedScoreBatches<CacheStrategy, MaskStrategy, SelectionStrategy,
-                KeyResidentCompute<typename CacheStrategy::Adapter, QUERY_RESIDENT, ALLOW_H4_TAIL>>(
+                KeyResidentCompute<typename CacheStrategy::Adapter, QUERY_RESIDENT>>(
                 query, weights, keySummary, actualKvLengths, blockTable, cuSeqLens,
                 selectedRegionIds, workspace, tiling, scratchOffset, pipe);
             return;
         }
         typename CacheStrategy::Adapter keyAdapter;
-        KeyResidentCompute<typename CacheStrategy::Adapter, QUERY_RESIDENT, ALLOW_H4_TAIL> compute;
+        KeyResidentCompute<typename CacheStrategy::Adapter, QUERY_RESIDENT> compute;
         compute.Init(query, weights, actualKvLengths, output, &tiling, pipe, &keyAdapter);
         CacheStrategy::InitAdapter(keyAdapter, keySummary, blockTable, cuSeqLens, &tiling, pipe);
         MaskStrategy::Process(compute);
@@ -1969,8 +1956,8 @@ public:
 
 
 namespace IndexerRegionScorePaged {
-template <typename CacheStrategy, typename MaskStrategy, typename SelectionStrategy, bool ALLOW_H4_TAIL = false>
-using D128QueryResidentRunner = RegionScoreRunner<CacheStrategy, MaskStrategy, SelectionStrategy, true, ALLOW_H4_TAIL>;
+template <typename CacheStrategy, typename MaskStrategy, typename SelectionStrategy>
+using D128QueryResidentRunner = RegionScoreRunner<CacheStrategy, MaskStrategy, SelectionStrategy, true>;
 } // namespace IndexerRegionScorePaged
 
 // 版权所有 (c) 2026 华为技术有限公司，遵循 CANN 开源软件许可协议 2.0。
