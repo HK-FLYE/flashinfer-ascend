@@ -40,6 +40,37 @@ struct TopKArguments {
 template <class SelectionPolicy, auto Compact>
 struct BlockTopK {
     template <class Tiling>
+    __aicore__ __attribute__((noinline)) static void RunCubeScoreBarrier(const Tiling &tiling)
+    {
+        using Sync = SparseIndexer::Common::SubblockPairBlockBarrierSyncPolicy;
+        Sync::GlobalBarrier();
+        if ((tiling.selectionConfig & kSelectionAlignedOutput) != 0U) {
+            Sync::GlobalBarrier();
+        }
+    }
+
+    template <class Tiling>
+    __aicore__ __attribute__((noinline)) static void RunVectorSelection(
+        GM_ADDR output, GM_ADDR actualKvLengths, GM_ADDR cuSeqLens, GM_ADDR ids,
+        GM_ADDR workspace, const Tiling &tiling, uint64_t scratchOffset, AscendC::TPipe *pipe)
+    {
+        using Sync = SparseIndexer::Common::SubblockPairBlockBarrierSyncPolicy;
+        Sync::GlobalBarrier();
+        const bool aligned = (tiling.selectionConfig & kSelectionAlignedOutput) != 0U;
+        GM_ADDR scratch = aligned ? workspace + scratchOffset : ids;
+        pipe->Reset();
+        SelectionPolicy::Select(TopKArguments<Tiling>{
+            output, actualKvLengths, cuSeqLens, scratch, tiling, pipe, aligned});
+        if (aligned) {
+            Sync::GlobalBarrier();
+            pipe->Reset();
+            Compact(scratch, ids, tiling.groups, tiling.totalTokens,
+                tiling.selectionConfig & kSelectionKeepMask, tiling.usedCubeCores,
+                pipe, tiling.batchBegin, tiling.batchCount);
+        }
+    }
+
+    template <class Tiling>
     __aicore__ static inline void Run(GM_ADDR output, GM_ADDR actualKvLengths,
         GM_ADDR cuSeqLens, GM_ADDR selectedRegionIds, GM_ADDR workspace,
         const Tiling &tiling, uint64_t scratchOffset, AscendC::TPipe *pipe)

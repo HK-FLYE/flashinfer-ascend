@@ -420,7 +420,7 @@ __aicore__ inline __ssbuf__ PageDmaMessage *PageDmaRing()
     return reinterpret_cast<__ssbuf__ PageDmaMessage *>(AscendC::GetSsbufBaseAddr());
 }
 
-template <bool PARTIAL_PAGES, bool PAIR_PAGES = false, bool STRIDED = false>
+template <bool PARTIAL_PAGES, bool PAIR_PAGES = false, bool STRIDED = false, bool SHARED_DMA = false>
 class ScalarPagedKeyResidentBringup final : public KeyResidentAdapterBase {
 public:
     __aicore__ inline void Init(GM_ADDR pagedKeySummary, GM_ADDR blockTable,
@@ -492,7 +492,11 @@ public:
 private:
     __aicore__ inline uint32_t CopyPageDmaMessage(uint32_t slot, uint32_t &sequence)
     {
-        AscendC::CrossCoreWaitFlag<4, PIPE_S>(kPageDmaReady + kPageDmaPeerOffset);
+        uint16_t peerOffset = kPageDmaPeerOffset;
+        if constexpr (SHARED_DMA) {
+            peerOffset = (sequence & 1U) * kPageDmaPeerOffset;
+        }
+        AscendC::CrossCoreWaitFlag<4, PIPE_S>(kPageDmaReady + peerOffset);
         const auto *msg = PageDmaRing() + sequence++ % kPageDmaDepth;
         const uint32_t count = msg->count;
         Nd2NzParams copy;
@@ -504,12 +508,16 @@ private:
         copy.dstNzMatrixStride = 16U * kPagedInputC0;
         for (uint32_t i = 0U; i < count; ++i) {
             const uint64_t header = msg->packed[i][0];
-            copy.ndNum = 1U + static_cast<uint32_t>((header >> 45U) & 1U);
+            if constexpr (SHARED_DMA) {
+                copy.ndNum = 1U + static_cast<uint32_t>((header >> 45U) & 31U);
+            } else {
+                copy.ndNum = 1U + static_cast<uint32_t>((header >> 45U) & 1U);
+            }
             copy.srcNdMatrixStride = msg->packed[i][1];
             const uint32_t row = static_cast<uint32_t>((header >> 40U) & 31U) * 16U;
             DataCopy(kL1_[slot][row * kPagedInputC0], pagedKeySummaryGm_[header & kPageDmaOffsetMask], copy);
         }
-        AscendC::CrossCoreSetFlag<4, PIPE_S>(kPageDmaConsumed + kPageDmaPeerOffset);
+        AscendC::CrossCoreSetFlag<4, PIPE_S>(kPageDmaConsumed + peerOffset);
         return count;
     }
 

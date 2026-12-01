@@ -3,6 +3,7 @@
 
 #include "block/block_schedule.hpp"
 #include "catlass/gemm/tile/tile_mmad.hpp"
+#include "guarded_resident_query_score.hpp"
 
 namespace IndexerRegionScorePaged::ResidentScoreTrial {
 
@@ -789,12 +790,25 @@ __aicore__ inline void Run(
             t.batchCount = PagedMin(t.batchTokens, t.totalTokens - begin);
             output = workspace + t.scorePoolOffset;
         }
+        const bool guardedDma = GuardedResidentScoreTrial::SharedDma::UseGeneralPageDmaMessages(t);
         if ASCEND_IS_AIC {
-            RunResidentCube(t, q, key, table, cu, kv, pipe);
+            if (guardedDma) {
+                GuardedResidentScoreTrial::RunResidentCube(t, q, key, table, cu, kv, pipe);
+            } else {
+                RunResidentCube(t, q, key, table, cu, kv, pipe);
+            }
         } else {
-            RunResidentVector(t, weights, output, cu, kv, table, pipe);
+            if (guardedDma) {
+                GuardedResidentScoreTrial::RunResidentVector(t, weights, output, cu, kv, table, pipe);
+            } else {
+                RunResidentVector(t, weights, output, cu, kv, table, pipe);
+            }
         }
-        FusedTopKStrategy::Run(output, kv, cu, ids, workspace, t, t.reservedStride0, pipe);
+        if ASCEND_IS_AIC {
+            FusedTopKStrategy::RunCubeScoreBarrier(t);
+        } else {
+            FusedTopKStrategy::RunVectorSelection(output, kv, cu, ids, workspace, t, t.reservedStride0, pipe);
+        }
         if (t.batchTokens == 0U) {
             return;
         }
