@@ -799,7 +799,7 @@ __aicore__ inline void Run(
             }
         } else {
             if (guardedDma) {
-                GuardedResidentScoreTrial::RunResidentVector(t, weights, output, cu, kv, table, pipe);
+                GuardedResidentScoreTrial::RunResidentVector(t, weights, output, key, cu, kv, table, pipe);
             } else {
                 RunResidentVector(t, weights, output, cu, kv, table, pipe);
             }

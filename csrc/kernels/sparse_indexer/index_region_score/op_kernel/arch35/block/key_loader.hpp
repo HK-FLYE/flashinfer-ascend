@@ -39,7 +39,8 @@ constexpr uint32_t kPagedKeyL1Bytes = kPagedKeyMacro * kPagedProxyDim * kQkEleme
 constexpr uint32_t kPagedKeyL1Slots = 2U;
 
 // 两种适配器共享 L1 双槽与事件生命周期，仅地址准备和请求范围不同。
-class KeyResidentAdapterBase {
+template <uint32_t KeySlots = kPagedKeyL1Slots>
+class KeyResidentAdapterStorage {
 protected:
     enum KeySlotState : uint8_t {
         kKeySlotFree = 0U,
@@ -54,7 +55,7 @@ public:
     {
         if ASCEND_IS_AIC {
             DrainKeyMacroSlots();
-            for (uint32_t slot = 0U; slot < kPagedKeyL1Slots; ++slot) {
+            for (uint32_t slot = 0U; slot < KeySlots; ++slot) {
                 pipe_->ReleaseEventID<HardEvent::MTE2_MTE1>(keyReady_[slot]);
                 pipe_->ReleaseEventID<HardEvent::MTE1_MTE2>(keyFree_[slot]);
             }
@@ -63,7 +64,7 @@ public:
 
     __aicore__ inline void WaitKeyMacroReady(uint32_t slot)
     {
-        if (slot >= kPagedKeyL1Slots || keySlotState_[slot] != kKeySlotReady) {
+        if (slot >= KeySlots || keySlotState_[slot] != kKeySlotReady) {
             return;
         }
         WaitFlag<HardEvent::MTE2_MTE1>(keyReady_[slot]);
@@ -72,7 +73,7 @@ public:
 
     __aicore__ inline void ReleaseKeyMacroSlot(uint32_t slot)
     {
-        if (slot >= kPagedKeyL1Slots || keySlotState_[slot] != kKeySlotConsumed) {
+        if (slot >= KeySlots || keySlotState_[slot] != kKeySlotConsumed) {
             return;
         }
         SetFlag<HardEvent::MTE1_MTE2>(keyFree_[slot]);
@@ -88,11 +89,10 @@ protected:
     __aicore__ inline void InitKeyMacroSlots()
     {
         if ASCEND_IS_AIC {
-            pipe_->InitBuffer(kL1PoolBuf_, kPagedKeyL1Slots * kPagedKeyL1Bytes);
+            pipe_->InitBuffer(kL1PoolBuf_, KeySlots * kPagedKeyL1Bytes);
             LocalTensor<QkInputType> kL1Pool = kL1PoolBuf_.Get<QkInputType>();
-            kL1_[0] = kL1Pool;
-            kL1_[1] = kL1Pool[kPagedKeyL1Bytes / kQkElementBytes];
-            for (uint32_t slot = 0U; slot < kPagedKeyL1Slots; ++slot) {
+            for (uint32_t slot = 0U; slot < KeySlots; ++slot) {
+                kL1_[slot] = kL1Pool[slot * (kPagedKeyL1Bytes / kQkElementBytes)];
                 keyReady_[slot] = pipe_->AllocEventID<HardEvent::MTE2_MTE1>();
                 keyFree_[slot] = pipe_->AllocEventID<HardEvent::MTE1_MTE2>();
                 keySlotState_[slot] = kKeySlotFree;
@@ -104,7 +104,7 @@ protected:
 
     __aicore__ inline void DrainKeyMacroSlots()
     {
-        for (uint32_t slot = 0U; slot < kPagedKeyL1Slots; ++slot) {
+        for (uint32_t slot = 0U; slot < KeySlots; ++slot) {
             if (keySlotState_[slot] == kKeySlotReady) {
                 WaitKeyMacroReady(slot);
             }
@@ -122,11 +122,13 @@ protected:
     PagedTilingData tiling_{};
     TPipe *pipe_ = nullptr;
     TBuf<TPosition::A1> kL1PoolBuf_;
-    LocalTensor<QkInputType> kL1_[kPagedKeyL1Slots];
-    TEventID keyReady_[kPagedKeyL1Slots];
-    TEventID keyFree_[kPagedKeyL1Slots];
-    KeySlotState keySlotState_[kPagedKeyL1Slots];
+    LocalTensor<QkInputType> kL1_[KeySlots];
+    TEventID keyReady_[KeySlots];
+    TEventID keyFree_[KeySlots];
+    KeySlotState keySlotState_[KeySlots];
 };
+
+using KeyResidentAdapterBase = KeyResidentAdapterStorage<>;
 
 template <class Element>
 struct BlockKeyLoader {
@@ -415,13 +417,40 @@ constexpr uint16_t kPageDmaReady = 6U;
 constexpr uint16_t kPageDmaConsumed = 7U;
 constexpr uint32_t kPageDmaPeerOffset = 16U;
 constexpr uint64_t kPageDmaOffsetMask = (uint64_t{1} << 40U) - 1U;
+constexpr uint16_t kSplitKeySlotFree = 8U;
+constexpr uint16_t kSplitKeyReady = 9U;
+constexpr uint16_t kSplitKeyAddressesReady = 12U;
+struct alignas(32) SplitKeyAddress {
+    uint64_t value;
+    uint64_t padding[3];
+};
+static_assert(kPageDmaDepth * (sizeof(PageDmaMessage) + sizeof(SplitKeyAddress)) <= 3U * 1024U);
+__aicore__ inline __ssbuf__ SplitKeyAddress *SplitKeyAddresses()
+{
+    return reinterpret_cast<__ssbuf__ SplitKeyAddress *>(
+        reinterpret_cast<__ssbuf__ uint8_t *>(AscendC::GetSsbufBaseAddr()) +
+        kPageDmaDepth * sizeof(PageDmaMessage));
+}
+
 __aicore__ inline __ssbuf__ PageDmaMessage *PageDmaRing()
 {
     return reinterpret_cast<__ssbuf__ PageDmaMessage *>(AscendC::GetSsbufBaseAddr());
 }
 
-template <bool PARTIAL_PAGES, bool PAIR_PAGES = false, bool STRIDED = false, bool SHARED_DMA = false>
-class ScalarPagedKeyResidentBringup final : public KeyResidentAdapterBase {
+template <bool PARTIAL_PAGES, bool PAIR_PAGES = false, bool STRIDED = false, bool SHARED_DMA = false,
+          uint32_t KeySlots = kPagedKeyL1Slots, bool SplitKey = false>
+class ScalarPagedKeyResidentBringup final : public KeyResidentAdapterStorage<KeySlots> {
+    using Base = KeyResidentAdapterStorage<KeySlots>;
+    using Base::InitKeyMacroSlots;
+    using Base::kKeySlotFree;
+    using Base::kKeySlotReady;
+    using Base::keyFree_;
+    using Base::keyReady_;
+    using Base::keySlotState_;
+    using Base::kL1_;
+    using Base::pipe_;
+    using Base::tiling_;
+
 public:
     __aicore__ inline void Init(GM_ADDR pagedKeySummary, GM_ADDR blockTable,
                                 GM_ADDR cuSeqLens, const PagedTilingData *tiling,
@@ -446,6 +475,14 @@ public:
             }
         }
         InitKeyMacroSlots();
+        if constexpr (SplitKey) {
+            for (uint32_t slot = 0U; slot < KeySlots; ++slot) {
+                splitPending_[slot] = false;
+                SplitKeyAddresses()[slot].value = reinterpret_cast<uint64_t>(kL1_[slot].GetPhyAddr());
+            }
+            AscendC::CrossCoreSetFlag<4, PIPE_S>(kSplitKeyAddressesReady);
+            AscendC::CrossCoreSetFlag<4, PIPE_S>(kSplitKeyAddressesReady + kPageDmaPeerOffset);
+        }
     }
 
     // 此接口将分页 K 宏转换为 Key 常驻 L1 操作数，Cube 路径需等待就绪并在消费后释放槽位。
@@ -455,7 +492,7 @@ public:
     {
         if (request >= tiling_.numRequests || kCount == 0U || kCount > kPagedKeyMacro ||
             kStart >= tiling_.seqK || kCount > tiling_.seqK - kStart ||
-            slot >= kPagedKeyL1Slots || kRowsAlign < kCount ||
+            slot >= KeySlots || kRowsAlign < kCount ||
             kRowsAlign > kPagedKeyMacro || (kRowsAlign % kPagedNAlignment) != 0U) {
             return 0U;
         }
@@ -484,17 +521,37 @@ public:
         return runCount;
     }
 
+    __aicore__ inline void WaitKeyMacroReady(uint32_t slot)
+    {
+        Base::WaitKeyMacroReady(slot);
+        if constexpr (SplitKey) {
+            if (splitPending_[slot]) {
+                AscendC::CrossCoreWaitFlag<4, PIPE_MTE1>(
+                    kSplitKeyReady + splitPeer_[slot] * kPageDmaPeerOffset);
+                splitPending_[slot] = false;
+            }
+        }
+    }
+
     __aicore__ inline bool GetRequestTokenSpan(uint32_t request, uint32_t &begin, uint32_t &end)
     {
         return request < tiling_.numRequests && LoadRequestTokenSpan(request, begin, end);
     }
 
 private:
+    bool splitPending_[SplitKey ? KeySlots : 1U];
+    uint32_t splitPeer_[SplitKey ? KeySlots : 1U];
+
     __aicore__ inline uint32_t CopyPageDmaMessage(uint32_t slot, uint32_t &sequence)
     {
         uint16_t peerOffset = kPageDmaPeerOffset;
         if constexpr (SHARED_DMA) {
             peerOffset = (sequence & 1U) * kPageDmaPeerOffset;
+        }
+        if constexpr (SplitKey) {
+            splitPeer_[slot] = sequence & 1U;
+            splitPending_[slot] = true;
+            AscendC::CrossCoreSetFlag<4, PIPE_MTE1>(kSplitKeySlotFree + peerOffset);
         }
         AscendC::CrossCoreWaitFlag<4, PIPE_S>(kPageDmaReady + peerOffset);
         const auto *msg = PageDmaRing() + sequence++ % kPageDmaDepth;

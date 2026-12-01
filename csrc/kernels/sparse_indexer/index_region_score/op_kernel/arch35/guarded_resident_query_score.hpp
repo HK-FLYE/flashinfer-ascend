@@ -1493,6 +1493,25 @@ __aicore__ __attribute__((noinline)) inline void RunSharedVector(
 
 } // namespace SharedDma
 
+} // namespace IndexerRegionScorePaged::GuardedResidentScoreTrial
+
+#include "packed_key_score.hpp"
+
+namespace IndexerRegionScorePaged::GuardedResidentScoreTrial {
+
+__aicore__ inline bool UsePackedKeyDma(const PagedTilingData &t, const Tasks::State &owner)
+{
+    // The measured crossover needs a sustained stream of complete K512
+    // macros. Short streams cannot amortize the extra UB-to-L1 stage.
+    constexpr uint32_t kMinFullMacrosPerPair = 20U;
+    return owner.maxBandRows == kDecodeRows &&
+        static_cast<uint64_t>(t.numRequests) * kDecodeRows == t.totalTokens &&
+        t.usedCubeCores != 0U &&
+        owner.fullMacroCount >= static_cast<uint64_t>(kMinFullMacrosPerPair) * t.usedCubeCores &&
+        t.cacheStridePage >= 16U * kDimension &&
+        t.cacheStridePage - 16U * kDimension <= UINT32_MAX;
+}
+
 __aicore__ inline bool UseSharedDma(const PagedTilingData &t, const Tasks::State &owner)
 {
     if (!SharedDma::UseGeneralPageDmaMessages(t) || UsePageDmaMessages(t, owner) ||
@@ -1515,6 +1534,10 @@ __aicore__ __attribute__((noinline)) inline void RunResidentCube(
 {
     auto owner = Tasks::Own(t, cu, kv, GetBlockIdx());
     if (UseSharedDma(t, owner)) {
+        if (UsePackedKeyDma(t, owner)) {
+            PackedKeyDma::RunSharedCube<3U, kDecodeRows>(t, q, k, table, cu, owner, pipe);
+            return;
+        }
         SharedDma::RunSharedCube(t, q, k, table, cu, owner, pipe);
         return;
     }
@@ -1530,10 +1553,14 @@ __aicore__ __attribute__((noinline)) inline void RunResidentCube(
 }
 
 __aicore__ __attribute__((noinline)) inline void RunResidentVector(
-    const PagedTilingData &t, GM_ADDR weights, GM_ADDR output, GM_ADDR cu, GM_ADDR kv, GM_ADDR table, TPipe *pipe)
+    const PagedTilingData &t, GM_ADDR weights, GM_ADDR output, GM_ADDR key, GM_ADDR cu, GM_ADDR kv, GM_ADDR table, TPipe *pipe)
 {
     auto owner = Tasks::Own(t, cu, kv, GetBlockIdx() / GetTaskRation());
     if (UseSharedDma(t, owner)) {
+        if (UsePackedKeyDma(t, owner)) {
+            PackedKeyDma::RunSharedVector(t, weights, output, table, key, owner, pipe);
+            return;
+        }
         SharedDma::RunSharedVector(t, weights, output, table, owner, pipe);
         return;
     }
