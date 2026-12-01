@@ -503,7 +503,7 @@ public:
         uint32_t runCount = 0U;
         if constexpr (PAIR_PAGES && sizeof(QkInputType) == 1U) {
             if (pageDmaSequence != nullptr) {
-                runCount = CopyPageDmaMessage(slot, *pageDmaSequence);
+                runCount = CopyPageDmaMessage(slot, *pageDmaSequence, kRowsAlign);
             }
         }
         if (runCount == 0U) {
@@ -542,7 +542,7 @@ private:
     bool splitPending_[SplitKey ? KeySlots : 1U];
     uint32_t splitPeer_[SplitKey ? KeySlots : 1U];
 
-    __aicore__ inline uint32_t CopyPageDmaMessage(uint32_t slot, uint32_t &sequence)
+    __aicore__ inline uint32_t CopyPageDmaMessage(uint32_t slot, uint32_t &sequence, uint32_t kRowsAlign)
     {
         uint16_t peerOffset = kPageDmaPeerOffset;
         if constexpr (SHARED_DMA) {
@@ -560,7 +560,7 @@ private:
         copy.nValue = 16U;
         copy.dValue = 256U;
         copy.srcDValue = 256U;
-        copy.dstNzC0Stride = 512U;
+        copy.dstNzC0Stride = kRowsAlign;
         copy.dstNzNStride = 1U;
         copy.dstNzMatrixStride = 16U * kPagedInputC0;
         for (uint32_t i = 0U; i < count; ++i) {

@@ -809,7 +809,9 @@ __aicore__ inline void Run(
         } else {
             FusedTopKStrategy::RunVectorSelection(output, kv, cu, ids, workspace, t, t.reservedStride0, pipe);
         }
-        if (t.batchTokens == 0U) {
+        // The barriers between batches protect reuse of the Score pool.
+        // After the final selection this kernel has no further access to it.
+        if (t.batchTokens == 0U || t.batchCount == t.totalTokens - begin) {
             return;
         }
         Sync::GlobalBarrier();

@@ -58,6 +58,7 @@ struct Tasks {
         int64_t uniformPosition = 0;
         uint32_t maxBandRows = 0U;
         uint64_t fullMacroCount = 0U;
+        uint32_t requestEnd = 0U;
     };
 
     __aicore__ static inline uint32_t Visible(const PagedTilingData &t, int64_t position)
@@ -77,7 +78,8 @@ struct Tasks {
     __aicore__ static inline bool NextBand(State &s, Band &band)
     {
         const auto &t = *s.tiling;
-        while (s.request < t.numRequests) {
+        const uint32_t limit = s.requestEnd == 0U ? t.numRequests : s.requestEnd;
+        while (s.request < limit) {
             const int32_t start = s.cu[s.request];
             const int32_t stop = s.cu[s.request + 1U];
             if (start < 0 || stop <= start || static_cast<uint32_t>(stop) > t.totalTokens) {
@@ -115,6 +117,25 @@ struct Tasks {
         State state{&t, reinterpret_cast<__gm__ const int32_t *>(cu),
             reinterpret_cast<__gm__ const int32_t *>(kv), 0U, 0U, 0U, 0U, 0U};
         const uint32_t batchEnd = BatchEnd(t);
+        // This mapping owns whole requests. It preserves coverage for arbitrary
+        // valid CU boundaries, including requests with zero or more than four rows.
+        if (t.numRequests == t.usedCubeCores && t.numRequests != 0U &&
+            static_cast<uint64_t>(t.numRequests) * kDecodeRows == t.totalTokens &&
+            t.batchBegin == 0U && batchEnd == t.totalTokens &&
+            t.cacheStridePage > static_cast<uint64_t>(t.summariesPerPage) * kDimension &&
+            t.cacheStrideRegion == kDimension) {
+            state.request = pair;
+            state.requestEnd = pair + 1U;
+            auto scan = state;
+            Band band;
+            while (NextBand(scan, band)) {
+                state.end += MacroCount(t, band);
+                const uint32_t visible = Visible(t, band.firstPosition + band.endQuery - band.firstQuery - 1U);
+                state.fullMacroCount += static_cast<uint64_t>(visible / kMacroColumns) * t.usedCubeCores;
+                state.maxBandRows = PagedMax(state.maxBandRows, band.endQuery - band.firstQuery);
+            }
+            return state;
+        }
         if (t.numRequests != 0U && t.totalTokens / kDecodeRows == t.numRequests &&
             t.totalTokens % kDecodeRows == 0U && t.batchBegin % kDecodeRows == 0U &&
             batchEnd % kDecodeRows == 0U && batchEnd > t.batchBegin) {
@@ -137,6 +158,40 @@ struct Tasks {
                     (Visible(t, position + kDecodeRows - 1U) / kMacroColumns);
                 state.first = total * pair / t.usedCubeCores;
                 state.end = total * (pair + 1U) / t.usedCubeCores;
+                return state;
+            }
+        }
+        // Cache the Q4 macro prefixes once so the route probe and the main
+        // iterator can both start at the first request owned by this pair.
+        constexpr uint32_t kMaxCachedRequests = 32U;
+        if (t.numRequests != 0U && t.numRequests <= kMaxCachedRequests &&
+            t.usedCubeCores != 0U && t.batchBegin == 0U && batchEnd == t.totalTokens &&
+            t.totalTokens == t.numRequests * kDecodeRows &&
+            t.cacheStridePage > static_cast<uint64_t>(t.summariesPerPage) * kDimension &&
+            t.cacheStrideRegion == kDimension) {
+            uint64_t prefixes[kMaxCachedRequests + 1U];
+            prefixes[0] = 0U;
+            uint64_t fullMacroCount = 0U;
+            bool q4 = state.cu[0] == 0;
+            for (uint32_t req = 0U; q4 && req < t.numRequests; ++req) {
+                q4 = state.cu[req + 1U] == static_cast<int32_t>((req + 1U) * kDecodeRows);
+                const uint32_t visible = Visible(t, static_cast<int64_t>(state.kv[req]) - 1);
+                fullMacroCount += visible / kMacroColumns;
+                prefixes[req + 1U] = prefixes[req] + (visible + kMacroColumns - 1U) / kMacroColumns;
+            }
+            if (q4) {
+                const uint64_t total = prefixes[t.numRequests];
+                state.first = total * pair / t.usedCubeCores;
+                state.end = total * (pair + 1U) / t.usedCubeCores;
+                state.fullMacroCount = fullMacroCount;
+                state.maxBandRows = kDecodeRows;
+                uint32_t req = 0U;
+                while (req < t.numRequests && prefixes[req + 1U] <= state.first) {
+                    ++req;
+                }
+                state.request = req;
+                state.nextQuery = req * kDecodeRows;
+                state.prefix = prefixes[req];
                 return state;
             }
         }
@@ -287,10 +342,12 @@ template <class Stage>
 __aicore__ inline void VisitBand(const PagedTilingData &t, const Tasks::Coord &work, Stage &stage)
 {
     stage.PrepareBand(work);
-    if (work.band.endQuery - work.band.firstQuery == kDecodeRows &&
-        HasCompleteDecodeMacros(t, work.band.firstPosition) && work.endMacro <= kDecodeColumns / kMacroColumns) {
+    uint32_t macro = work.firstMacro;
+    if (work.band.endQuery - work.band.firstQuery == kDecodeRows) {
         const uint32_t q = work.band.firstQuery;
-        for (uint32_t macro = work.firstMacro; macro < work.endMacro; ++macro) {
+        const uint32_t fullEnd = PagedMin(work.endMacro,
+            Tasks::Visible(t, work.band.firstPosition) / kMacroColumns);
+        for (; macro < fullEnd; ++macro) {
             const uint32_t begin = macro * kMacroColumns;
             stage.BeginMacro(work, macro, kMacroColumns);
             stage.BeginRows(work.band, q, kDecodeRows);
@@ -300,9 +357,8 @@ __aicore__ inline void VisitBand(const PagedTilingData &t, const Tasks::Coord &w
             stage.Step(work.band, Tile{q, kDecodeRows, begin + 3U * kColumns, kColumns});
             stage.EndMacro();
         }
-        return;
     }
-    for (uint32_t macro = work.firstMacro; macro < work.endMacro; ++macro) {
+    for (; macro < work.endMacro; ++macro) {
         const uint32_t macroBase = macro * kMacroColumns;
         const uint32_t extent = Extent(t, work.band, macro);
         stage.BeginMacro(work, macro, extent);
@@ -780,6 +836,19 @@ __aicore__ inline bool UseGeneralPageDmaMessages(const PagedTilingData &t)
             QkInputDim(t), t.numPhysicalPages, t.seqK);
 }
 
+// Only extend an established descriptor stream to a completely overwritten, page-aligned tail.
+__aicore__ inline uint32_t PageDmaEnd(const PagedTilingData &t, const Tasks::Coord &work)
+{
+    const uint32_t fullEnd = FullMacroEnd(t, work);
+    if (fullEnd > work.firstMacro + 1U && fullEnd < work.endMacro) {
+        const uint32_t columns = Extent(t, work.band, fullEnd);
+        if (columns != 0U && columns % 16U == 0U) {
+            return fullEnd + 1U;
+        }
+    }
+    return fullEnd;
+}
+
 class PageDmaProducer {
 public:
     __aicore__ inline PageDmaProducer(const PagedTilingData &t, TPipe *pipe) : t_(t), pipe_(pipe) {}
@@ -791,12 +860,13 @@ public:
         pageReady_ = pipe_->AllocEventID<HardEvent::MTE2_S>();
     }
 
-    __aicore__ inline void IssuePageTable(uint32_t request, uint32_t macro, uint32_t ordinal)
+    __aicore__ inline void IssuePageTable(uint32_t request, uint32_t macro, uint32_t ordinal, uint32_t pages)
     {
         if ((ordinal & 1U) != GetSubBlockIdx()) {
             return;
         }
         pendingOrdinal_ = ordinal;
+        pendingPages_ = pages;
         pagePending_ = true;
         const uint64_t firstPage = static_cast<uint64_t>(macro) * 32U;
         pendingFallback_ = request >= t_.numRequests || firstPage > t_.pageCols ||
@@ -832,20 +902,20 @@ public:
         }
         uint32_t count = 0U;
         uint32_t i = 0U;
-        for (; i < 32U;) {
+        for (; i < pendingPages_;) {
             const uint32_t current = static_cast<uint32_t>(page[i]);
             if (current >= t_.numPhysicalPages) {
                 break;
             }
             uint32_t matrices = 1U;
             uint64_t sourceStride = 0U;
-            if (i + 1U < 32U) {
+            if (i + 1U < pendingPages_) {
                 const uint32_t next = static_cast<uint32_t>(page[i + 1U]);
                 if (next > current && next < t_.numPhysicalPages) {
                     const uint32_t delta = next - current;
                     sourceStride = static_cast<uint64_t>(delta) * t_.cacheStridePage;
                     matrices = 2U;
-                    while (i + matrices < 32U) {
+                    while (i + matrices < pendingPages_) {
                         const uint32_t following = static_cast<uint32_t>(page[i + matrices]);
                         const uint32_t previous = static_cast<uint32_t>(page[i + matrices - 1U]);
                         if (following >= t_.numPhysicalPages || following <= previous ||
@@ -863,13 +933,13 @@ public:
             ++count;
             i += matrices;
         }
-        msg->count = i == 32U ? count : 0U;
+        msg->count = i == pendingPages_ ? count : 0U;
         AscendC::CrossCoreSetFlag<4, PIPE_S>(kPageDmaReady);
     }
 
-    __aicore__ inline void Produce(uint32_t request, uint32_t macro, uint32_t ordinal)
+    __aicore__ inline void Produce(uint32_t request, uint32_t macro, uint32_t ordinal, uint32_t pages)
     {
-        IssuePageTable(request, macro, ordinal);
+        IssuePageTable(request, macro, ordinal, pages);
         ResolvePageTable();
     }
 
@@ -889,6 +959,7 @@ private:
     TEventID pageReady_;
     uint32_t produced_ = 0U;
     uint32_t pendingOrdinal_ = 0U;
+    uint32_t pendingPages_ = 0U;
     bool pagePending_ = false;
     bool pendingFallback_ = false;
 };
@@ -959,7 +1030,7 @@ public:
         decodeWork_ = work;
         const uint32_t fullEnd = FullMacroEnd(t_, work);
         descriptorBegin_ = work.firstMacro + 1U;
-        descriptorEnd_ = pageDmaEnabled_ && fullEnd - work.firstMacro > 1U ? fullEnd : descriptorBegin_;
+        descriptorEnd_ = pageDmaEnabled_ && fullEnd - work.firstMacro > 1U ? PageDmaEnd(t_, work) : descriptorBegin_;
         dualDecode_ = kDualDecodeReduction && descriptorEnd_ > descriptorBegin_ &&
             work.band.endQuery - work.band.firstQuery == kDecodeRows;
         decodeLookahead_ = false;
@@ -1204,7 +1275,7 @@ private:
     {
         const uint32_t count = Extent(t_, work.band, macro);
         key_.PrepareKeyMacroToL1(work.request, macro * kMacroColumns, count, slot,
-            PagedAlignUp(count, 16U), macro >= descriptorBegin_ && macro < descriptorEnd_ && count == kMacroColumns ?
+            PagedAlignUp(count, 16U), macro >= descriptorBegin_ && macro < descriptorEnd_ ?
                 &pageDmaSequence_ : nullptr);
     }
 
@@ -1288,7 +1359,7 @@ public:
     {
         const uint32_t fullEnd = FullMacroEnd(t_, work);
         pageDmaBegin_ = work.firstMacro + 1U;
-        pageDmaEnd_ = pageDmaEnabled_ && fullEnd - work.firstMacro > 1U ? fullEnd : pageDmaBegin_;
+        pageDmaEnd_ = pageDmaEnabled_ && fullEnd - work.firstMacro > 1U ? PageDmaEnd(t_, work) : pageDmaBegin_;
         dualDecode_ = kDualDecodeReduction && pageDmaEnd_ > pageDmaBegin_ &&
             work.band.endQuery - work.band.firstQuery == kDecodeRows;
         rowsPerVec_ = dualDecode_ ? kDecodeRows / 2U : kRowsPerVec;
@@ -1298,7 +1369,8 @@ public:
             nextBandOrdinal_ += pageDmaEnd_ - pageDmaBegin_;
             const uint32_t primeEnd = PagedMin(pageDmaEnd_, pageDmaBegin_ + 2U);
             for (uint32_t macro = pageDmaBegin_; macro < primeEnd; ++macro) {
-                pageDma_.Produce(work.request, macro, bandOrdinal_ + macro - pageDmaBegin_);
+                pageDma_.Produce(work.request, macro, bandOrdinal_ + macro - pageDmaBegin_,
+                    Extent(t_, work.band, macro) / 16U);
             }
         }
         const auto &band = work.band;
@@ -1334,7 +1406,8 @@ public:
     {
         pageDmaPending_ = pageDmaEnd_ > pageDmaBegin_ && macro + 3U < pageDmaEnd_;
         if (pageDmaPending_) {
-            pageDma_.IssuePageTable(work.request, macro + 3U, bandOrdinal_ + macro + 3U - pageDmaBegin_);
+            pageDma_.IssuePageTable(work.request, macro + 3U, bandOrdinal_ + macro + 3U - pageDmaBegin_,
+                Extent(t_, work.band, macro + 3U) / 16U);
         }
     }
     __aicore__ inline void EndMacro() {}
@@ -1503,7 +1576,7 @@ __aicore__ inline bool UsePackedKeyDma(const PagedTilingData &t, const Tasks::St
 {
     // The measured crossover needs a sustained stream of complete K512
     // macros. Short streams cannot amortize the extra UB-to-L1 stage.
-    constexpr uint32_t kMinFullMacrosPerPair = 20U;
+    constexpr uint32_t kMinFullMacrosPerPair = 10U;
     return owner.maxBandRows == kDecodeRows &&
         static_cast<uint64_t>(t.numRequests) * kDecodeRows == t.totalTokens &&
         t.usedCubeCores != 0U &&

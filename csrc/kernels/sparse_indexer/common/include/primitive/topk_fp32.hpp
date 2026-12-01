@@ -69,7 +69,30 @@ __simd_vf__ void PrepareFp32Keys(__ubuf__ uint32_t *buffer, uint32_t validCount,
     Reg::Duplicate(validLimit, static_cast<int32_t>(validCount));
     Reg::Duplicate(zeroFloat, 0.0f);
     Reg::Duplicate(validThreshold, invalidScore);
-    for (uint32_t offset = 0U; offset < alignedCount; offset += kKeyLanes) {
+    // Full score vectors require only the score-valid predicate.
+    const uint32_t unmaskedCount = validCount / kKeyLanes * kKeyLanes;
+    for (uint32_t offset = 0U; offset < unmaskedCount; offset += kKeyLanes) {
+        Reg::RegTensor<uint32_t> bits;
+        Reg::RegTensor<uint32_t> sign;
+        Reg::RegTensor<uint32_t> xorMask;
+        Reg::RegTensor<uint32_t> key;
+        Reg::MaskReg isZero;
+        Reg::MaskReg isNegative;
+        Reg::MaskReg scoreValid;
+        Reg::LoadAlign<uint32_t>(bits, buffer + offset);
+        Reg::Compare<float, CMPMODE::EQ>(isZero,
+            reinterpret_cast<Reg::RegTensor<float> &>(bits), zeroFloat, all);
+        Reg::Select(bits, zeroBits, bits, isZero);
+        Reg::And(sign, bits, signBit, all);
+        Reg::Compare<uint32_t, CMPMODE::GT>(isNegative, sign, zeroBits, all);
+        Reg::Select(xorMask, allBits, signBit, isNegative);
+        Reg::Xor(key, bits, xorMask, all);
+        Reg::Compare<float, CMPMODE::GT>(scoreValid,
+            reinterpret_cast<Reg::RegTensor<float> &>(bits), validThreshold, all);
+        Reg::Select(key, key, zeroBits, scoreValid);
+        Reg::StoreAlign<uint32_t>(buffer + offset, key, all);
+    }
+    for (uint32_t offset = unmaskedCount; offset < alignedCount; offset += kKeyLanes) {
         Reg::RegTensor<uint32_t> bits;
         Reg::RegTensor<int32_t> positions;
         Reg::RegTensor<uint32_t> sign;

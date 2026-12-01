@@ -39,8 +39,10 @@ public:
     {
         splitKey_ = splitKey;
         if (splitKey_) {
-            pipe_->InitBuffer(keyHalf_, 256U * 256U);
-            pipe_->InitBuffer(keyNz_, 2U * kKeyNzPanelBytes);
+            aivKeyPages_ = t_.numRequests < t_.usedCubeCores ? 8U : 16U;
+            const uint32_t aivRows = aivKeyPages_ * 16U;
+            pipe_->InitBuffer(keyHalf_, aivRows * kDimension);
+            pipe_->InitBuffer(keyNz_, (aivRows / kKeyNzRows) * kKeyNzPanelBytes);
             key_.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t *>(key));
             keyHalfReady_ = pipe_->AllocEventID<HardEvent::MTE2_V>();
             keyNzReady_ = pipe_->AllocEventID<HardEvent::V_MTE3>();
@@ -113,7 +115,7 @@ public:
             halfValid_ = false;
             return;
         }
-        const uint32_t aicPages = splitKey_ ? 16U : 32U;
+        const uint32_t aicPages = 32U - aivKeyPages_;
         uint32_t count = 0U;
         uint32_t i = 0U;
         for (; i < aicPages;) {
@@ -152,7 +154,7 @@ public:
         if (splitKey_) {
             WaitFlag<HardEvent::MTE3_MTE2>(keyHalfFree_);
             auto bytes = keyHalf_.Get<uint8_t>();
-            uint32_t index = 16U;
+            uint32_t index = aicPages;
             while (index < 32U) {
                 const uint32_t pageId = static_cast<uint32_t>(page[index]);
                 uint32_t run = 1U;
@@ -163,7 +165,7 @@ public:
                 const uint64_t offset = static_cast<uint64_t>(pageId) * t_.cacheStridePage;
                 const DataCopyExtParams params{static_cast<uint16_t>(run), 16U * 256U,
                     static_cast<uint32_t>(t_.cacheStridePage - 16U * 256U), 0U, 0U};
-                DataCopyPad(bytes[(index - 16U) * 16U * 256U], key_[offset], params,
+                DataCopyPad(bytes[(index - aicPages) * 16U * kDimension], key_[offset], params,
                     DataCopyPadExtParams<uint8_t>{false, 0U, 0U, 0U});
                 index += run;
             }
@@ -186,10 +188,12 @@ public:
         }
         if (halfValid_) {
             constexpr uint32_t ndPanelBytes = kKeyNzRows * kDimension;
+            const uint32_t aivRows = aivKeyPages_ * 16U;
+            const uint32_t panelCount = aivRows / kKeyNzRows;
             WaitFlag<HardEvent::MTE2_V>(keyHalfReady_);
             auto *nd = reinterpret_cast<__ubuf__ uint16_t *>(keyHalf_.Get<uint16_t>().GetPhyAddr());
             auto *nz = reinterpret_cast<__ubuf__ uint16_t *>(keyNz_.Get<uint16_t>().GetPhyAddr());
-            for (uint32_t panel = 0U; panel < 2U; ++panel) {
+            for (uint32_t panel = 0U; panel < panelCount; ++panel) {
                 asc_vf_call<PackKeyNz128>(nz + panel * kKeyNzPanelBytes / sizeof(uint16_t),
                     nd + panel * ndPanelBytes / sizeof(uint16_t));
             }
@@ -197,9 +201,9 @@ public:
             AscendC::CrossCoreWaitFlag<4, PIPE_MTE3>(kSplitKeySlotFree);
             WaitFlag<HardEvent::V_MTE3>(keyNzReady_);
             const uint64_t destination = SplitKeyAddresses()[pendingKeySlot_].value;
-            auto *dst = reinterpret_cast<__cbuf__ uint8_t *>(destination + 256U * kKeyNzC0Bytes);
+            auto *dst = reinterpret_cast<__cbuf__ uint8_t *>(destination + (kMacroColumns - aivRows) * kKeyNzC0Bytes);
             auto *src = reinterpret_cast<__ubuf__ uint8_t *>(nz);
-            for (uint32_t panel = 0U; panel < 2U; ++panel) {
+            for (uint32_t panel = 0U; panel < panelCount; ++panel) {
                 AscendC::CopyUbufToCbuf(dst + panel * kKeyNzRows * kKeyNzC0Bytes,
                     src + panel * kKeyNzPanelBytes, kKeyNzFragments, kKeyNzRows,
                     kKeyNzPitch - kKeyNzRows, kMacroColumns - kKeyNzRows);
@@ -235,6 +239,7 @@ private:
     GlobalTensor<uint8_t> key_;
     TEventID keyHalfReady_, keyNzReady_, keyHalfFree_;
     bool splitKey_ = false;
+    uint32_t aivKeyPages_ = 0U;
     uint32_t bandFirstMacro_ = 0U;
     uint32_t pendingKeySlot_ = 0U;
     bool halfPending_ = false;

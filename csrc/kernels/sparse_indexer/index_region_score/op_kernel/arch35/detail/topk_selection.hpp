@@ -918,6 +918,12 @@ public:
 
     __aicore__ inline void Process()
     {
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510) && \
+    defined(ORIG_DTYPE_QUERY) && defined(DT_FLOAT8_E4M3FN) && (ORIG_DTYPE_QUERY == DT_FLOAT8_E4M3FN)
+        if (TryOverlappedHighPrefixRows()) {
+            return;
+        }
+#endif
         DefaultRowPolicy policy;
         ProcessRows(policy);
     }
@@ -952,6 +958,72 @@ public:
     }
 
 private:
+    using PairedRowWorkspace = SparseTopK::HighPrefixWorkspace<9216U, 512U>;
+    static constexpr uint32_t kPairedRowBytes =
+        AlignUp(PairedRowWorkspace::kWorkspaceBytes + kNativeTopK * sizeof(uint32_t), kDmaBlockBytes);
+    static_assert(2U * kPairedRowBytes <= SelectionWorkspace::kBytes);
+
+    __aicore__ inline void QueueHighPrefixRow(LocalTensor<uint8_t> work, uint32_t row, uint32_t history)
+    {
+        const DataCopyExtParams copy{1U, history * static_cast<uint32_t>(sizeof(float)), 0U, 0U, 0U};
+        const DataCopyPadExtParams<float> pad{false, 0U, 0U, 0.0F};
+        DataCopyPad(work.ReinterpretCast<float>(), scores_[ScoreOffset(0U, row + batchBegin_)], copy, pad);
+    }
+
+    __aicore__ inline bool SelectAndStoreHighPrefixRow(LocalTensor<uint8_t> work,
+        uint32_t row, uint32_t history)
+    {
+        auto keys = work.ReinterpretCast<uint32_t>();
+        SparseTopK::PrepareFp32Keys(reinterpret_cast<__ubuf__ uint32_t *>(keys.GetPhyAddr()),
+            history, AlignUp(history, kRadixBlockElements), kInvalidScore);
+        auto ids = work[PairedRowWorkspace::kWorkspaceBytes].ReinterpretCast<uint32_t>();
+        const auto status = SparseTopK::SelectHighPrefixIds<SparseTopK::NoMask, PairedRowWorkspace>(
+            work, ids, history, kNativeTopK);
+        if (status != SparseTopK::SelectionStatus::Success) {
+            return false;
+        }
+        SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
+        WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
+        const DataCopyExtParams copy{1U, kNativeTopK * sizeof(int32_t), 0U, 0U, 0U};
+        DataCopyPad(selectedIds_[SelectedOffset(row)], ids.ReinterpretCast<int32_t>(), copy);
+        return true;
+    }
+
+    __aicore__ __attribute__((noinline)) bool TryOverlappedHighPrefixRows()
+    {
+        if (groups_ != 1U || topK_ != kNativeTopK || selectedStride_ % 8U != 0U || usedCubeCores_ == 0U) {
+            return false;
+        }
+        const uint32_t workers = SelectionWorkerCount(tokens_);
+        const uint32_t first = GetBlockIdx();
+        const uint32_t second = first + workers;
+        if (first >= workers || second >= tokens_ || second + workers < tokens_) {
+            return false;
+        }
+        const uint32_t firstHistory = HistoryLength(first + batchBegin_);
+        const uint32_t secondHistory = HistoryLength(second + batchBegin_);
+        if (firstHistory <= topK_ || firstHistory > PairedRowWorkspace::kMaxElements ||
+            secondHistory <= topK_ || secondHistory > PairedRowWorkspace::kMaxElements) {
+            return false;
+        }
+        auto base = ub_.Get<uint8_t>();
+        auto other = base[kPairedRowBytes];
+        QueueHighPrefixRow(base, first, firstHistory);
+        SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
+        QueueHighPrefixRow(other, second, secondHistory);
+        SetFlag<HardEvent::MTE2_V>(EVENT_ID1);
+        WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
+        const bool firstOk = SelectAndStoreHighPrefixRow(base, first, firstHistory);
+        WaitFlag<HardEvent::MTE2_V>(EVENT_ID1);
+        if (!firstOk) {
+            return false;
+        }
+        const bool secondOk = SelectAndStoreHighPrefixRow(other, second, secondHistory);
+        SetFlag<HardEvent::MTE3_S>(EVENT_ID0);
+        WaitFlag<HardEvent::MTE3_S>(EVENT_ID0);
+        return secondOk;
+    }
+
     __aicore__ inline uint32_t SelectionWorkerCount(uint64_t rowUnits) const
     {
         const uint32_t available = usedCubeCores_ * GetTaskRation();
