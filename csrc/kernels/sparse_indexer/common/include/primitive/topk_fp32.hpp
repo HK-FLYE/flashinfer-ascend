@@ -181,16 +181,6 @@ __simd_callee__ inline void FindTargetBinInline(__ubuf__ uint32_t *idxBuf, __ubu
     }
 }
 
-template <bool LOAD_K, bool LAST = false>
-__simd_vf__ void FindTargetBinVFImpl(__ubuf__ uint32_t *idxBuf, __ubuf__ uint32_t *nkValueBuf,
-    __ubuf__ uint32_t *histogramsBuf, __ubuf__ uint32_t *kValue, uint32_t bottomK,
-    __ubuf__ uint32_t *idx0Buf = nullptr, __ubuf__ uint32_t *idx1Buf = nullptr,
-    __ubuf__ uint32_t *idx2Buf = nullptr)
-{
-    FindTargetBinInline<LOAD_K, LAST>(idxBuf, nkValueBuf, histogramsBuf, kValue,
-        bottomK, idx0Buf, idx1Buf, idx2Buf);
-}
-
 // Compile-time byte stages share the load, prefix mask and histogram layout.
 template <uint32_t BYTE>
 __simd_callee__ inline void HistogramsInline(__ubuf__ uint32_t *histogramsBuf, __ubuf__ uint32_t *inputBuf,
@@ -250,13 +240,6 @@ __simd_callee__ inline void HistogramsInline(__ubuf__ uint32_t *histogramsBuf, _
     StoreHistogram(histogramsBuf, cout0, cout1, cout0Even, cout0Odd, cout1Even, cout1Odd, all16, all32);
 }
 
-template <uint32_t BYTE>
-__simd_vf__ void HistogramsVFImpl(__ubuf__ uint32_t *histogramsBuf, __ubuf__ uint32_t *inputBuf,
-    __ubuf__ uint32_t *idx0Buf, __ubuf__ uint32_t *idx1Buf, __ubuf__ uint32_t *idx2Buf,
-    uint16_t vfLoop)
-{
-    HistogramsInline<BYTE>(histogramsBuf, inputBuf, idx0Buf, idx1Buf, idx2Buf, vfLoop);
-}
 template <bool EQUAL>
 __simd_vf__ void FindIdxOutputVFImpl(__ubuf__ uint32_t *outputIdxBuf, __ubuf__ uint32_t *inputBuf,
     __ubuf__ uint32_t *kValue, uint16_t vfLoop)
@@ -289,49 +272,6 @@ __simd_vf__ void FindValueOutputVFImpl(__ubuf__ uint32_t *outputValueBuf, __ubuf
         Reg::LoadAlign<uint32_t, Reg::LoadDist::DIST_NORM>(tmpIdx, tmpIdxBuf + i * kKeyLanes);
         Reg::Gather(outputValue, inputValueBuf, tmpIdx, pregB32Reg10);
         Reg::StoreAlign<uint32_t, Reg::StoreDist::DIST_NORM>(outputValueBuf + i * kKeyLanes, outputValue, pregB32Reg10);
-    }
-}
-
-// Select indices from padded keys and optionally gather the selected values.
-template <bool ISOUTVALUE>
-__aicore__ inline void LiTopKVF(const LocalTensor<uint32_t> &tmpIdxLocal,
-                                const LocalTensor<uint32_t> &outputValueLocal,
-                                const LocalTensor<uint32_t> &inputValueLocal,
-                                const LocalTensor<uint32_t> &histogramsLocal, const LocalTensor<uint32_t> &idx0Local,
-                                const LocalTensor<uint32_t> &idx1Local, const LocalTensor<uint32_t> &idx2Local,
-                                const LocalTensor<uint32_t> &idx3Local, const LocalTensor<uint32_t> &nkValueLocal,
-                                uint32_t topK, uint32_t validLen)
-{
-    __ubuf__ uint32_t *tmpIdxBuf = (__ubuf__ uint32_t *)tmpIdxLocal.GetPhyAddr();
-    __ubuf__ uint32_t *inputValueBuf = (__ubuf__ uint32_t *)inputValueLocal.GetPhyAddr();
-    __ubuf__ uint32_t *histogramsBuf = (__ubuf__ uint32_t *)histogramsLocal.GetPhyAddr();
-    __ubuf__ uint32_t *idx0Buf = (__ubuf__ uint32_t *)idx0Local.GetPhyAddr();
-    __ubuf__ uint32_t *idx1Buf = (__ubuf__ uint32_t *)idx1Local.GetPhyAddr();
-    __ubuf__ uint32_t *idx2Buf = (__ubuf__ uint32_t *)idx2Local.GetPhyAddr();
-    __ubuf__ uint32_t *idx3Buf = (__ubuf__ uint32_t *)idx3Local.GetPhyAddr();
-    __ubuf__ uint32_t *nkValueBuf = (__ubuf__ uint32_t *)nkValueLocal.GetPhyAddr();
-    uint32_t bottomK = validLen - topK + 1;
-    uint16_t histogramsLoopNum = (validLen + kHistogramInputElements - 1U) / kHistogramInputElements;
-    uint16_t inputLoopNum = (validLen + kKeyLanes - 1U) / kKeyLanes;
-    HistogramsVFImpl<0U>(histogramsBuf, inputValueBuf, idx0Buf, idx1Buf, idx2Buf, histogramsLoopNum);
-    FindTargetBinVFImpl<false>(idx0Buf, nkValueBuf, histogramsBuf, nkValueBuf, bottomK);
-    HistogramsVFImpl<1U>(histogramsBuf, inputValueBuf, idx0Buf, idx1Buf, idx2Buf, histogramsLoopNum);
-    FindTargetBinVFImpl<true>(idx1Buf, nkValueBuf, histogramsBuf, nkValueBuf, 0);
-    HistogramsVFImpl<2U>(histogramsBuf, inputValueBuf, idx0Buf, idx1Buf, idx2Buf, histogramsLoopNum);
-    FindTargetBinVFImpl<true>(idx2Buf, nkValueBuf, histogramsBuf, nkValueBuf, 0);
-    HistogramsVFImpl<3U>(histogramsBuf, inputValueBuf, idx0Buf, idx1Buf, idx2Buf, histogramsLoopNum);
-    FindTargetBinVFImpl<true, true>(idx3Buf, nkValueBuf, histogramsBuf, nkValueBuf, 0U, idx0Buf, idx1Buf, idx2Buf);
-    const uint32_t outputTail = topK / kKeyLanes * kKeyLanes;
-    const uint32_t paddedTopK = (topK + kKeyLanes - 1U) / kKeyLanes * kKeyLanes;
-    AscendC::Duplicate(tmpIdxLocal[outputTail], uint32_t{0}, paddedTopK - outputTail);
-    // 先输出大于阈值的编号。
-    FindIdxOutputVFImpl<false>(tmpIdxBuf, inputValueBuf, nkValueBuf, inputLoopNum);
-    // 再按输入顺序补齐等于阈值的编号。
-    FindIdxOutputVFImpl<true>(tmpIdxBuf, inputValueBuf, nkValueBuf, inputLoopNum);
-    if constexpr (ISOUTVALUE) {
-        auto* outputValueBuf = reinterpret_cast<__ubuf__ uint32_t *>(outputValueLocal.GetPhyAddr());
-        const uint16_t outputLoops = (topK + kKeyLanes - 1U) / kKeyLanes;
-        FindValueOutputVFImpl(outputValueBuf, inputValueBuf, tmpIdxBuf, outputLoops);
     }
 }
 
@@ -398,6 +338,7 @@ __simd_callee__ inline void GatherPrefixKeysInPlace(__ubuf__ uint32_t *keys,
 }
 
 // Count strict winners, then emit winners and the earliest threshold ties in ID order.
+template <bool ContiguousIds = false>
 __simd_callee__ inline void GatherPrefixFinalIds(__ubuf__ uint32_t *outputIds,
     __ubuf__ uint32_t *keys, __ubuf__ uint32_t *positions,
     __ubuf__ uint32_t *thresholdPtr, uint32_t count, uint32_t keepCount)
@@ -432,7 +373,11 @@ __simd_callee__ inline void GatherPrefixFinalIds(__ubuf__ uint32_t *outputIds,
         Reg::RegTensor<uint32_t> key, id, packed, prefix, rank, increment;
         Reg::MaskReg greater, equal, withinLimit, takeEqual, selected;
         Reg::LoadAlign(key, keys + offset);
-        Reg::LoadAlign(id, positions + offset);
+        if constexpr (ContiguousIds) {
+            Reg::Arange(reinterpret_cast<Reg::RegTensor<int32_t> &>(id), static_cast<int32_t>(offset));
+        } else {
+            Reg::LoadAlign(id, positions + offset);
+        }
         Reg::Compare<uint32_t, CMPMODE::GT>(greater, key, threshold, active);
         Reg::Compare<uint32_t, CMPMODE::EQ>(equal, key, threshold, active);
         Reg::Unsqueeze<uint32_t>(prefix, equal);
@@ -456,40 +401,102 @@ __simd_callee__ inline void PrefixStageFence()
     Reg::LocalMemBar<Reg::MemType::VEC_STORE, Reg::MemType::VEC_LOAD>();
 }
 
-__simd_vf__ void SelectHighPrefixVF(__ubuf__ uint32_t *input,
-    __ubuf__ uint32_t *mapping, __ubuf__ uint32_t *histogram,
+__simd_callee__ inline void FindHighPrefixRank(__ubuf__ uint32_t *input, __ubuf__ uint32_t *histogram,
     __ubuf__ uint32_t *b0, __ubuf__ uint32_t *b1, __ubuf__ uint32_t *b2,
-    __ubuf__ uint32_t *rank, __ubuf__ uint32_t *countOut, uint32_t aligned, uint32_t keepCount)
+    __ubuf__ uint32_t *rank, uint16_t loops, uint32_t bottomK)
 {
     PrefixStageFence();
-    RadixDetail::HistogramsInline<0U>(histogram, input, b0, b1, b2, aligned / kHistogramInputElements);
+    RadixDetail::HistogramsInline<0U>(histogram, input, b0, b1, b2, loops);
     PrefixStageFence();
-    RadixDetail::FindTargetBinInline<false>(b0, rank, histogram, rank, aligned - keepCount + 1U);
+    RadixDetail::FindTargetBinInline<false>(b0, rank, histogram, rank, bottomK);
     PrefixStageFence();
-    RadixDetail::HistogramsInline<1U>(histogram, input, b0, b1, b2, aligned / kHistogramInputElements);
+    RadixDetail::HistogramsInline<1U>(histogram, input, b0, b1, b2, loops);
     PrefixStageFence();
     RadixDetail::FindTargetBinInline<true>(b1, rank, histogram, rank, 0U);
-    PrefixStageFence();
-    CompactHighPrefixPositions(mapping, input, b0, b1, countOut, aligned);
 }
 
-__simd_vf__ void SelectLowSuffixVF(__ubuf__ uint32_t *input,
-    __ubuf__ uint32_t *mapping, __ubuf__ uint32_t *histogram,
-    __ubuf__ uint32_t *b0, __ubuf__ uint32_t *b1, __ubuf__ uint32_t *b2,
-    __ubuf__ uint32_t *b3, __ubuf__ uint32_t *rank, __ubuf__ uint32_t *outputIds,
-    uint32_t count, uint32_t aligned, uint32_t keepCount)
+__simd_callee__ inline void RefineLowSuffixRank(__ubuf__ uint32_t *input, __ubuf__ uint32_t *histogram,
+    __ubuf__ uint32_t *b0, __ubuf__ uint32_t *b1, __ubuf__ uint32_t *b2, __ubuf__ uint32_t *b3,
+    __ubuf__ uint32_t *rank, uint16_t loops)
 {
-    GatherPrefixKeysInPlace(input, mapping, count, aligned);
     PrefixStageFence();
-    RadixDetail::HistogramsInline<2U>(histogram, input, b0, b1, b2, aligned / kHistogramInputElements);
+    RadixDetail::HistogramsInline<2U>(histogram, input, b0, b1, b2, loops);
     PrefixStageFence();
     RadixDetail::FindTargetBinInline<true>(b2, rank, histogram, rank, 0U);
     PrefixStageFence();
-    RadixDetail::HistogramsInline<3U>(histogram, input, b0, b1, b2, aligned / kHistogramInputElements);
+    RadixDetail::HistogramsInline<3U>(histogram, input, b0, b1, b2, loops);
     PrefixStageFence();
     RadixDetail::FindTargetBinInline<true, true>(b3, rank, histogram, rank, 0U, b0, b1, b2);
+}
+
+// Rank a caller-prepared window without leaving the VF between radix stages.
+__simd_vf__ void RankRadixWindow(__ubuf__ uint32_t *input, __ubuf__ uint32_t *histogram,
+    __ubuf__ uint32_t *b0, __ubuf__ uint32_t *b1, __ubuf__ uint32_t *b2, __ubuf__ uint32_t *b3,
+    __ubuf__ uint32_t *rank, uint16_t loops, uint32_t bottomK)
+{
+    FindHighPrefixRank(input, histogram, b0, b1, b2, rank, loops, bottomK);
+    RefineLowSuffixRank(input, histogram, b0, b1, b2, b3, rank, loops);
+}
+
+template <class Workspace = DefaultHighPrefixWorkspace, bool Compact = true>
+__simd_vf__ void SelectHighPrefixVF(__ubuf__ uint32_t *input,
+    __ubuf__ uint32_t *mapping, __ubuf__ uint32_t *histogram,
+    uint32_t aligned, uint32_t keepCount)
+{
+    auto b0 = histogram + Workspace::kBucket0Offset;
+    auto b1 = histogram + Workspace::kBucket1Offset;
+    FindHighPrefixRank(input, histogram, b0, b1, histogram + Workspace::kBucket2Offset,
+        histogram + Workspace::kRankOffset, aligned / kHistogramInputElements, aligned - keepCount + 1U);
+    if constexpr (Compact) {
+        PrefixStageFence();
+        CompactHighPrefixPositions(mapping, input, b0, b1, histogram + Workspace::kCountOffset, aligned);
+    }
+}
+
+// Underfill means the selected high prefix is zero: every nonzero key was
+// compacted, in ascending original-ID order. Emit exactly keepCount entries.
+__simd_vf__ void EmitUnderfilledPrefixIds(__ubuf__ uint32_t *outputIds,
+    __ubuf__ uint32_t *positions, uint32_t count, uint32_t keepCount)
+{
+    auto all = Reg::CreateMask<uint32_t, Reg::MaskPattern::ALL>();
+    Reg::RegTensor<uint32_t> limit, zero, invalidId;
+    Reg::Duplicate(limit, count);
+    Reg::Duplicate(zero, 0U);
+    Reg::Duplicate(invalidId, UINT32_MAX);
+    for (uint32_t offset = 0U; offset < keepCount; offset += kKeyLanes) {
+        uint32_t remaining = keepCount - offset;
+        auto active = Reg::UpdateMask<uint32_t>(remaining);
+        Reg::RegTensor<uint32_t> lanes, safe, ids;
+        Reg::MaskReg valid;
+        Reg::Arange(reinterpret_cast<Reg::RegTensor<int32_t> &>(lanes), static_cast<int32_t>(offset));
+        Reg::Compare<uint32_t, CMPMODE::LT>(valid, lanes, limit, active);
+        if (count != 0U) {
+            // Inactive lanes read only the initialized first compact position.
+            Reg::Select(safe, lanes, zero, valid);
+            Reg::Gather(ids, positions, safe, all);
+            Reg::Select(ids, ids, invalidId, valid);
+        } else {
+            Reg::Duplicate(ids, UINT32_MAX);
+        }
+        Reg::StoreAlign(outputIds + offset, ids, active);
+    }
+}
+
+template <class Workspace = DefaultHighPrefixWorkspace, bool Dense = false>
+__simd_vf__ void SelectLowSuffixVF(__ubuf__ uint32_t *input,
+    __ubuf__ uint32_t *mapping, __ubuf__ uint32_t *histogram, __ubuf__ uint32_t *outputIds,
+    uint32_t count, uint32_t aligned, uint32_t keepCount)
+{
+    if constexpr (!Dense) {
+        GatherPrefixKeysInPlace(input, mapping, count, aligned);
+    }
+    auto rank = histogram + Workspace::kRankOffset;
+    RefineLowSuffixRank(input, histogram,
+        histogram + Workspace::kBucket0Offset, histogram + Workspace::kBucket1Offset,
+        histogram + Workspace::kBucket2Offset, histogram + Workspace::kBucket3Offset,
+        rank, aligned / kHistogramInputElements);
     PrefixStageFence();
-    GatherPrefixFinalIds(outputIds, input, mapping, rank, count, keepCount);
+    GatherPrefixFinalIds<Dense>(outputIds, input, mapping, rank, count, keepCount);
 }
 
 } // namespace Detail
@@ -543,10 +550,13 @@ __simd_vf__ void ApplyMaskVF(__ubuf__ uint32_t *keys, uint32_t count,
 // selecting smaller IDs at ties.
 // The caller synchronizes V to MTE3 before copying outputIds to GM, or V to S
 // before reading it with Scalar. SelectHighPrefixIds does not own GM loads, stores or TPipe.
-// InsufficientCandidates leaves outputIds untouched. Input workspace is mutable
+// By default InsufficientCandidates leaves outputIds untouched. With PadUnderfill,
+// fewer than keepCount nonzero keys instead succeed, followed by UINT32_MAX padding.
+// The count<keepCount early return still leaves outputIds untouched in either policy.
+// Input workspace is mutable
 // on all paths, so a caller taking a fallback must reload or reconstruct keys.
 // The Workspace type sets row and keep capacities; count>=keepCount is required.
-template <class MaskPolicy = NoMask, class Workspace = DefaultHighPrefixWorkspace>
+template <class MaskPolicy = NoMask, class Workspace = DefaultHighPrefixWorkspace, bool PadUnderfill = false>
 __aicore__ inline SelectionStatus SelectHighPrefixIds(LocalTensor<uint8_t> workspace,
     LocalTensor<uint32_t> outputIds, uint32_t count, uint32_t keepCount,
     __ubuf__ uint32_t *maskData = nullptr, uint32_t row = 0U)
@@ -560,34 +570,31 @@ __aicore__ inline SelectionStatus SelectHighPrefixIds(LocalTensor<uint8_t> works
     auto keys = workspace.ReinterpretCast<uint32_t>();
     auto positions = workspace[Workspace::kPositionsOffset].template ReinterpretCast<uint32_t>();
     auto hist = workspace[Workspace::kHistogramOffset].template ReinterpretCast<uint32_t>();
-    auto bucket0 = hist[Workspace::kBucket0Offset];
-    auto bucket1 = hist[Workspace::kBucket1Offset];
-    auto bucket2 = hist[Workspace::kBucket2Offset];
-    auto bucket3 = hist[Workspace::kBucket3Offset];
-    auto kth = hist[Workspace::kRankOffset];
     auto countOut = hist[Workspace::kCountOffset];
     const uint32_t aligned = (count + kHistogramInputElements - 1U) / kHistogramInputElements * kHistogramInputElements;
     auto input = reinterpret_cast<__ubuf__ uint32_t *>(keys.GetPhyAddr());
     auto mapping = reinterpret_cast<__ubuf__ uint32_t *>(positions.GetPhyAddr());
     auto histogram = reinterpret_cast<__ubuf__ uint32_t *>(hist.GetPhyAddr());
-    auto b0 = reinterpret_cast<__ubuf__ uint32_t *>(bucket0.GetPhyAddr());
-    auto b1 = reinterpret_cast<__ubuf__ uint32_t *>(bucket1.GetPhyAddr());
-    auto b2 = reinterpret_cast<__ubuf__ uint32_t *>(bucket2.GetPhyAddr());
-    auto b3 = reinterpret_cast<__ubuf__ uint32_t *>(bucket3.GetPhyAddr());
-    auto rank = reinterpret_cast<__ubuf__ uint32_t *>(kth.GetPhyAddr());
     if constexpr (MaskPolicy::kEnabled) {
         Detail::ApplyMaskVF<MaskPolicy>(input, count, aligned, maskData, row);
     }
-    Detail::SelectHighPrefixVF(input, mapping, histogram, b0, b1, b2, rank,
-        reinterpret_cast<__ubuf__ uint32_t *>(countOut.GetPhyAddr()), aligned, keepCount);
+    Detail::SelectHighPrefixVF<Workspace>(input, mapping, histogram, aligned, keepCount);
     SetFlag<HardEvent::V_S>(EVENT_ID0);
     WaitFlag<HardEvent::V_S>(EVENT_ID0);
     const uint32_t compactCount = countOut.GetValue(0U);
     if (compactCount < keepCount) {
+        if constexpr (PadUnderfill) {
+            // A nonzero high prefix would retain at least K keys. A zero prefix
+            // retains all nonzero keys, so positions already contain the final IDs.
+            Detail::EmitUnderfilledPrefixIds(
+                reinterpret_cast<__ubuf__ uint32_t *>(outputIds.GetPhyAddr()),
+                mapping, compactCount, keepCount);
+            return SelectionStatus::Success;
+        }
         return SelectionStatus::InsufficientCandidates;
     }
     const uint32_t compactAligned = (compactCount + kHistogramInputElements - 1U) / kHistogramInputElements * kHistogramInputElements;
-    Detail::SelectLowSuffixVF(input, mapping, histogram, b0, b1, b2, b3, rank,
+    Detail::SelectLowSuffixVF<Workspace>(input, mapping, histogram,
         reinterpret_cast<__ubuf__ uint32_t *>(outputIds.GetPhyAddr()),
         compactCount, compactAligned, keepCount);
     return SelectionStatus::Success;
@@ -607,8 +614,31 @@ __aicore__ inline void SelectRadixWindow(const LocalTensor<uint32_t> &positions,
     const LocalTensor<uint32_t> &bucket3, const LocalTensor<uint32_t> &nextRank,
     uint32_t topK, uint32_t validLen)
 {
-    RadixDetail::LiTopKVF<ReturnValues>(positions, outputValues, keys, histogram,
-        bucket0, bucket1, bucket2, bucket3, nextRank, topK, validLen);
+    auto *positionsBuf = reinterpret_cast<__ubuf__ uint32_t *>(positions.GetPhyAddr());
+    auto *inputBuf = reinterpret_cast<__ubuf__ uint32_t *>(keys.GetPhyAddr());
+    auto *histogramBuf = reinterpret_cast<__ubuf__ uint32_t *>(histogram.GetPhyAddr());
+    auto *b0 = reinterpret_cast<__ubuf__ uint32_t *>(bucket0.GetPhyAddr());
+    auto *b1 = reinterpret_cast<__ubuf__ uint32_t *>(bucket1.GetPhyAddr());
+    auto *b2 = reinterpret_cast<__ubuf__ uint32_t *>(bucket2.GetPhyAddr());
+    auto *b3 = reinterpret_cast<__ubuf__ uint32_t *>(bucket3.GetPhyAddr());
+    auto *rank = reinterpret_cast<__ubuf__ uint32_t *>(nextRank.GetPhyAddr());
+    const uint32_t bottomK = validLen - topK + 1U;
+    const uint16_t histogramLoops = (validLen + kHistogramInputElements - 1U) / kHistogramInputElements;
+    const uint16_t inputLoops = (validLen + kKeyLanes - 1U) / kKeyLanes;
+    Detail::RankRadixWindow(inputBuf, histogramBuf, b0, b1, b2, b3, rank,
+        histogramLoops, bottomK);
+    const uint32_t outputTail = topK / kKeyLanes * kKeyLanes;
+    const uint32_t paddedTopK = (topK + kKeyLanes - 1U) / kKeyLanes * kKeyLanes;
+    AscendC::Duplicate(positions[outputTail], uint32_t{0}, paddedTopK - outputTail);
+    // 先输出大于阈值的编号。
+    RadixDetail::FindIdxOutputVFImpl<false>(positionsBuf, inputBuf, rank, inputLoops);
+    // 再按输入顺序补齐等于阈值的编号。
+    RadixDetail::FindIdxOutputVFImpl<true>(positionsBuf, inputBuf, rank, inputLoops);
+    if constexpr (ReturnValues) {
+        auto *outputValueBuf = reinterpret_cast<__ubuf__ uint32_t *>(outputValues.GetPhyAddr());
+        const uint16_t outputLoops = (topK + kKeyLanes - 1U) / kKeyLanes;
+        RadixDetail::FindValueOutputVFImpl(outputValueBuf, inputBuf, positionsBuf, outputLoops);
+    }
 }
 
 } // namespace SparseIndexer::Common::Primitive::TopK
