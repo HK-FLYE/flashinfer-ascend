@@ -2,10 +2,47 @@
 #define INDEXER_REGION_SCORE_BLOCK_MMAD_HPP
 
 #include "stage_registry.hpp"
+#include "query_partition.hpp"
 
 namespace IndexerRegionScorePaged {
 
 struct RegionScoreBlockMmad {
+    // ExactRows is used by the H4 resident path, whose slices begin on four-row boundaries.
+    template <bool ExactRows = false>
+    __aicore__ inline static void PublishPartitionedCubeResult(
+        uint32_t heads, LocalTensor<float> &cL0, LocalTensor<float> mmOut, TEventID fixToM,
+        uint32_t mAlign, uint32_t nAlign, uint32_t queryCount, uint32_t groupCount,
+        uint32_t resultSlot, uint32_t singleQueryOwner = 0U)
+    {
+        CrossCoreWaitFlag<PAGED_SYNC_MODE, PIPE_FIX>(PAGED_C_FREE_EVENT + resultSlot);
+        CrossCoreWaitFlag<PAGED_SYNC_MODE, PIPE_FIX>(
+            PAGED_C_FREE_EVENT + resultSlot + PAGED_AIV1_EVENT_OFFSET);
+
+        for (uint32_t subBlock = 0U; subBlock < 2U; ++subBlock) {
+            const auto part = PartitionScoreRows(
+                queryCount, groupCount, heads, subBlock, singleQueryOwner);
+            if (part.scoreCount != 0U) {
+                FixpipeParamsC310<CO2Layout::ROW_MAJOR> fp;
+                fp.mSize = ExactRows ? part.scoreCount * heads : part.sourceRowCount;
+                fp.nSize = nAlign;
+                fp.srcStride = mAlign;
+                fp.dstStride = PAGED_NR;
+                fp.params.ndNum = 1U;
+                fp.params.srcNdStride = 0U;
+                fp.params.dstNdStride = 0U;
+                fp.dualDstCtl = 0U;
+                fp.reluEn = true;
+                fp.subBlockId = subBlock;
+                const uint32_t sourceRowStart = ExactRows ? part.scoreStart * heads : part.sourceRowStart;
+                Fixpipe<float, float, PAGED_FIX_TO_UB_ROW_MAJOR>(mmOut,
+                    cL0[resultSlot * PAGED_M_MAX * PAGED_NR + sourceRowStart * 16U], fp);
+            }
+            CrossCoreSetFlag<PAGED_SYNC_MODE, PIPE_FIX>(PAGED_C_READY_EVENT + resultSlot +
+                subBlock * PAGED_AIV1_EVENT_OFFSET);
+        }
+        SetFlag<HardEvent::FIX_M>(fixToM);
+    }
+
     __aicore__ inline static void RunTileMmad(
         const PagedTilingData &tiling, LocalTensor<float> &cL0, LocalTensor<QkInputType> &qL0,
         LocalTensor<QkInputType> &kL0, TEventID fixToM, TEventID mToMte1, TEventID mToFix,

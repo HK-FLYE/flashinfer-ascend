@@ -6,6 +6,35 @@
 namespace IndexerRegionScorePaged {
 
 struct RegionScoreBlockReduceHead {
+    __aicore__ inline static void ReduceWideH4Rows(
+        LocalTensor<float> destination, LocalTensor<float> source,
+        LocalTensor<float> weights, uint32_t rows)
+    {
+        IndexerRegionScoreVector::WeightedReduceH4RowsVF<2U, PAGED_H4_WEIGHT_ROW_STRIDE>(
+            destination, source, weights, 0U, PAGED_NR, PAGED_NR);
+        const auto tailDestination = destination[16U * PAGED_NR];
+        const auto tailSource = source[16U * PAGED_H * PAGED_NR];
+        constexpr uint32_t tailWeightOffset = 16U * PAGED_H4_WEIGHT_ROW_STRIDE;
+        switch (rows - 16U) {
+            case 4U:
+                IndexerRegionScoreVector::WeightedReduceH4RowsVF<2U, PAGED_H4_WEIGHT_ROW_STRIDE, 4U>(
+                    tailDestination, tailSource, weights, tailWeightOffset, PAGED_NR, PAGED_NR);
+                break;
+            case 8U:
+                IndexerRegionScoreVector::WeightedReduceH4RowsVF<2U, PAGED_H4_WEIGHT_ROW_STRIDE, 8U>(
+                    tailDestination, tailSource, weights, tailWeightOffset, PAGED_NR, PAGED_NR);
+                break;
+            case 12U:
+                IndexerRegionScoreVector::WeightedReduceH4RowsVF<2U, PAGED_H4_WEIGHT_ROW_STRIDE, 12U>(
+                    tailDestination, tailSource, weights, tailWeightOffset, PAGED_NR, PAGED_NR);
+                break;
+            case 16U:
+                IndexerRegionScoreVector::WeightedReduceH4RowsVF<2U, PAGED_H4_WEIGHT_ROW_STRIDE>(
+                    tailDestination, tailSource, weights, tailWeightOffset, PAGED_NR, PAGED_NR);
+                break;
+        }
+    }
+
     template <class Element>
     __aicore__ inline static void LoadWeightRows(
         LocalTensor<Element> destination, GlobalTensor<Element> source,
@@ -60,6 +89,7 @@ struct RegionScoreBlockReduceHead {
                    static_cast<uint64_t>(UINT32_MAX) / sizeof(float);
     }
 
+    template <bool GroupRows = false>
     __aicore__ inline static void StoreRows(const PagedTilingData &tiling, TEventID ready,
                                       GlobalTensor<float> &output, uint32_t group, uint32_t firstQ,
                                       uint32_t kStart, uint32_t kCount,
@@ -71,12 +101,13 @@ struct RegionScoreBlockReduceHead {
         const uint64_t outputOffset =
             static_cast<uint64_t>(group) * tiling.outputStrideGroup +
             static_cast<uint64_t>(firstQ - tiling.batchBegin) * tiling.outputStrideToken + kStart;
-        if (CanUseOutput2D(tiling.outputStrideToken, kCount)) {
+        const uint64_t outputRowStride = GroupRows ? tiling.outputStrideGroup : tiling.outputStrideToken;
+        if (CanUseOutput2D(outputRowStride, kCount)) {
             DataCopyExtParams params{
                 static_cast<uint16_t>(rowCount),
                 static_cast<uint32_t>(kCount * sizeof(float)),
                 static_cast<uint32_t>((rowStride - kCount) * sizeof(float) / 32U),
-                static_cast<uint32_t>((tiling.outputStrideToken - kCount) * sizeof(float)), 0U};
+                static_cast<uint32_t>((outputRowStride - kCount) * sizeof(float)), 0U};
             DataCopyPad(output[outputOffset], source, params);
             return;
         }
@@ -84,7 +115,7 @@ struct RegionScoreBlockReduceHead {
             DataCopyExtParams params{
                 1U, static_cast<uint32_t>(kCount * sizeof(float)), 0U, 0U, 0U};
             DataCopyPad(
-                output[outputOffset + static_cast<uint64_t>(row) * tiling.outputStrideToken],
+                output[outputOffset + static_cast<uint64_t>(row) * outputRowStride],
                 source[row * rowStride], params);
         }
     }

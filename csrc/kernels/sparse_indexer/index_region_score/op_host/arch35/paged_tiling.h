@@ -331,20 +331,61 @@ ge::graphStatus IndexerRegionScorePagedTiling(gert::TilingContext *context)
     // Compile-time cache, mask and TopK selection strategies are encoded in the key.
     const uint32_t weightDtype = GetPagedWeightDtype(weightsDtype);
     uint64_t tilingKey = IndexerRegionScore::MakeTilingKey(1U, static_cast<uint32_t>(*maskMode));
-    const bool causalH4Tail = *maskMode == 3 && native16 && heads == 4 &&
-        static_cast<uint64_t>(totalTokens) >= (groups == 1 ? 32U :
-            (16U + static_cast<uint64_t>(groups) - 1U) / static_cast<uint64_t>(groups)) &&
-        *maxRegionLen >= 129 &&
-        (*maxRegionLen % 128) != 0;
-    if (causalH4Tail) {
-        tilingKey |= IndexerRegionScore::TILING_KEY_H4_TAIL;
+    auto scoreSchedule = IndexerRegionScorePaged::ScoreSchedule::Auto;
+    const bool fp8CausalResident = *maskMode == 3 &&
+        queryDesc->GetDataType() == ge::DT_FLOAT8_E4M3FN;
+    const uint32_t residentMacroCols = native16 ? 256U :
+        IndexerRegionScore::FP8_RESIDENT_KEY_MACRO_COLUMNS;
+    // New dtype/mask routes require at least two logical K macros to reuse Q.
+    // FP8 causal preserves the original short-K and model Decode dispatch.
+    const bool residentWork = fp8CausalResident ||
+        static_cast<uint64_t>(*maxRegionLen) > residentMacroCols;
+    if (residentWork && groups == 1 && heads == 4 && q.GetDim(3) == 256 &&
+        weightDtype == 0U && summariesPerCachePage == 16 && requestCount > 0U &&
+        requestCount <= IndexerRegionScore::FP8_RESIDENT_MAX_REQUESTS) {
+        constexpr uint32_t queryRows = IndexerRegionScore::FP8_RESIDENT_QUERY_TILE_ROWS;
+        const uint32_t macroCols = residentMacroCols;
+        const uint32_t bandTiles = IndexerRegionScore::FP8_RESIDENT_QUERY_BAND_TILES /
+            (native16 ? 2U : 1U);
+        const uint64_t tokens = static_cast<uint64_t>(totalTokens);
+        const uint64_t regions = static_cast<uint64_t>(*maxRegionLen);
+        const uint64_t queryTiles = (tokens + queryRows - 1U) / queryRows;
+        const uint64_t keyMacros = (regions + macroCols - 1U) / macroCols;
+        if (tokens <= static_cast<uint64_t>(requestCount) * queryRows) {
+            tilingKey |= IndexerRegionScore::TILING_KEY_QUERY_RESIDENT;
+        } else {
+            const uint64_t fullQueryWave = static_cast<uint64_t>(usedCubeCores) * bandTiles;
+            const bool useFullQueryBands = requestCount == 1U &&
+                queryTiles > fullQueryWave / 2U && queryTiles <= fullQueryWave &&
+                keyMacros >= 2U * bandTiles;
+            const bool regularGrid = requestCount == 1U &&
+                (regions <= IndexerRegionScore::FP8_RESIDENT_KEY_MICRO_COLUMNS ||
+                 (keyMacros == 1U && queryTiles <= usedCubeCores) ||
+                 (keyMacros <= bandTiles && keyMacros > 1U && queryTiles > fullQueryWave) ||
+                 (regions % macroCols == 0U && queryTiles >= fullQueryWave && keyMacros >= queryTiles));
+            // Preserve the regular grid for very small K and aligned K-heavy work.
+            // One wave of dense resident Q bands keeps the two Q slots.
+            if (!regularGrid) {
+                if (requestCount == 1U && keyMacros == 1U) {
+                    // The logical K bound fits one macro. Rotate Q32/K512
+                    // tiles rather than building a longer resident Q band.
+                    tilingKey |= IndexerRegionScore::TILING_KEY_ADAPTIVE_RESIDENT;
+                    scoreSchedule = IndexerRegionScorePaged::ScoreSchedule::Rotate;
+                } else if (useFullQueryBands) {
+                    tilingKey |= IndexerRegionScore::TILING_KEY_QUERY_RESIDENT;
+                } else if (*maskMode != 0 ||
+                    keyMacros >= IndexerRegionScore::RESIDENT_MASK0_AUTO_MIN_KEY_MACROS) {
+                    tilingKey |= IndexerRegionScore::TILING_KEY_ADAPTIVE_RESIDENT;
+                }
+            }
+        }
     }
-    context->SetTilingKey(tilingKey);
     size_t *workspace = context->GetWorkspaceSizes(1);
     OP_CHECK_NULL_WITH_CONTEXT(context, workspace);
     workspace[0] = platform.GetLibApiWorkSpaceSize();
 
     IndexerRegionScorePaged::PagedTilingData data{};
+    data.scoreSchedule = scoreSchedule;
     data.totalTokens = static_cast<uint32_t>(totalTokens);
     data.weightDtype = weightDtype;
     data.groups = static_cast<uint32_t>(groups);
@@ -414,6 +455,15 @@ ge::graphStatus IndexerRegionScorePagedTiling(gert::TilingContext *context)
                     return ge::GRAPH_FAILED);
         data.cacheStridePage = static_cast<uint64_t>(strides->GetStride(0));
     }
+    // T == 4B is a shape filter. The device validates request boundaries in cu_seq_lens.
+    if (tilingKey == INDEXER_REGION_SCORE_TILING_KEY_PAGED_MASK3_QUERY_RESIDENT &&
+        queryDesc->GetDataType() == ge::DT_FLOAT8_E4M3FN &&
+        requestCount <= 32U && totalTokens == 4LL * requestCount &&
+        *regionSize == 8 && *topK == 512 && pageCols >= 32 && pageCols % 8 == 0 &&
+        data.cacheStridePage > static_cast<uint64_t>(summariesPerCachePage) * data.proxyDim) {
+        tilingKey = IndexerRegionScore::MakeTilingKey(1U, 3U, IndexerRegionScore::SpecOpt::ModelDecode);
+    }
+    context->SetTilingKey(tilingKey);
     data.blockTableStrideRequest = data.pageCols;
     data.outputStrideToken = topkOnly ? (uint64_t(*maxRegionLen) + 7U) / 8U * 8U :
         static_cast<uint64_t>(out.GetDim(2));
