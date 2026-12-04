@@ -1523,25 +1523,14 @@ struct IdCompactBatchPolicy {
     }
 };
 
-__aicore__ __attribute__((noinline)) static void RunIdCompactBatch(GM_ADDR scores, GM_ADDR actualKvLengths,
-                            GM_ADDR cuSeqLens, GM_ADDR selectedIds,
-                            uint32_t groups, uint32_t tokens,
-                            uint64_t scoreStrideGroup, uint64_t scoreStrideToken,
-                            uint32_t rout, uint32_t maxRegionLen, uint32_t topK,
-                            uint32_t maskMode, uint32_t regionSize,
-                            uint32_t numRequests, uint32_t usedCubeCores,
-                            TPipe *pipe, bool alignedSelection = false,
-                            uint32_t batchBegin = 0U, uint32_t batchCount = 0U,
-                            GM_ADDR gbsaIdx = nullptr)
+template <class Arguments>
+__aicore__ __attribute__((noinline)) static void RunIdCompactBatch(const Arguments &arguments)
 {
     if ASCEND_IS_AIC {
         return;
     }
     Selector selector;
-    selector.Init(scores, actualKvLengths, cuSeqLens, selectedIds,
-                  groups, tokens, scoreStrideGroup, scoreStrideToken, rout,
-                  maxRegionLen, topK, maskMode, regionSize,
-                  numRequests, usedCubeCores, pipe, alignedSelection, batchBegin, batchCount, gbsaIdx);
+    arguments.InitSelector(selector);
     IdCompactBatchPolicy::Process(selector);
 }
 
@@ -1549,25 +1538,14 @@ __aicore__ __attribute__((noinline)) static void RunIdCompactBatch(GM_ADDR score
 #endif
 
 // 评分与寻址资源释放并全核同步后，运行独立 AIV 选择流水。
-__aicore__ inline void Run(GM_ADDR scores, GM_ADDR actualKvLengths,
-                            GM_ADDR cuSeqLens, GM_ADDR selectedIds,
-                            uint32_t groups, uint32_t tokens,
-                            uint64_t scoreStrideGroup, uint64_t scoreStrideToken,
-                            uint32_t rout, uint32_t maxRegionLen, uint32_t topK,
-                            uint32_t maskMode, uint32_t regionSize,
-                            uint32_t numRequests, uint32_t usedCubeCores,
-                            TPipe *pipe, bool alignedSelection = false,
-                            uint32_t batchBegin = 0U, uint32_t batchCount = 0U,
-                            GM_ADDR gbsaIdx = nullptr)
+template <class Arguments>
+__aicore__ inline void Run(const Arguments &arguments)
 {
     if ASCEND_IS_AIC {
         return;
     }
     Selector selector;
-    selector.Init(scores, actualKvLengths, cuSeqLens, selectedIds,
-                  groups, tokens, scoreStrideGroup, scoreStrideToken, rout,
-                  maxRegionLen, topK, maskMode, regionSize,
-                  numRequests, usedCubeCores, pipe, alignedSelection, batchBegin, batchCount, gbsaIdx);
+    arguments.InitSelector(selector);
     selector.Process();
 }
 

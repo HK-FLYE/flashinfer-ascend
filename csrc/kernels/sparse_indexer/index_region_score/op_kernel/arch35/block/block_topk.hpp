@@ -24,10 +24,9 @@ struct TopKArguments {
     bool alignedSelection;
     GM_ADDR gbsaIdx;
 
-    template <auto Select>
-    __aicore__ inline void SelectRows() const
+    __aicore__ inline void InitSelector(IndexerRegionScore::FusedSelect::Selector &selector) const
     {
-        Select(output, actualKvLengths, cuSeqLens, scratch,
+        selector.Init(output, actualKvLengths, cuSeqLens, scratch,
             tiling.groups, tiling.totalTokens,
             tiling.outputStrideGroup, tiling.outputStrideToken,
             static_cast<uint32_t>(tiling.outputStrideToken),
@@ -55,20 +54,7 @@ struct BlockTopK {
         GM_ADDR output, GM_ADDR actualKvLengths, GM_ADDR cuSeqLens, GM_ADDR ids, GM_ADDR gbsaIdx,
         GM_ADDR workspace, const Tiling &tiling, uint64_t scratchOffset, AscendC::TPipe *pipe)
     {
-        using Sync = SparseIndexer::Common::SubblockPairBlockBarrierSyncPolicy;
-        Sync::GlobalBarrier();
-        const bool aligned = (tiling.selectionConfig & kSelectionAlignedOutput) != 0U;
-        GM_ADDR scratch = aligned ? workspace + scratchOffset : ids;
-        pipe->Reset();
-        SelectionPolicy::Select(TopKArguments<Tiling>{
-            output, actualKvLengths, cuSeqLens, scratch, tiling, pipe, aligned, gbsaIdx});
-        if (aligned) {
-            Sync::GlobalBarrier();
-            pipe->Reset();
-            Compact(scratch, ids, tiling.groups, tiling.totalTokens,
-                tiling.selectionConfig & kSelectionKeepMask, tiling.usedCubeCores,
-                pipe, tiling.batchBegin, tiling.batchCount);
-        }
+        Run(output, actualKvLengths, cuSeqLens, ids, gbsaIdx, workspace, tiling, scratchOffset, pipe);
     }
 
     template <class Tiling>
@@ -108,7 +94,7 @@ struct FusedTopKPolicy {
     template <class Arguments>
     __aicore__ static inline void Select(const Arguments &arguments)
     {
-        arguments.template SelectRows<IndexerRegionScore::FusedSelect::Run>();
+        IndexerRegionScore::FusedSelect::Run(arguments);
     }
 };
 
@@ -127,7 +113,7 @@ struct IdCompactBatchTopKPolicy {
     template <class Arguments>
     __aicore__ static inline void Select(const Arguments &arguments)
     {
-        arguments.template SelectRows<IndexerRegionScore::FusedSelect::RunIdCompactBatch>();
+        IndexerRegionScore::FusedSelect::RunIdCompactBatch(arguments);
     }
 };
 
