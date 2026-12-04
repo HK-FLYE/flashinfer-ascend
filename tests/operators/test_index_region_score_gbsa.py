@@ -53,7 +53,7 @@ def test_public_wrapper_routes_output_option(monkeypatch):
 
     monkeypatch.setattr(_ops, "ensure_registered", lambda: None)
     def dispatch(*args, return_indices, out, **kwargs):
-        return [] if out else list(args if return_indices else args[:2])
+        return args
 
     monkeypatch.setattr(torch.ops.flashinfer, "index_region_score", dispatch, raising=False)
     tensors = (object(), object(), object())
@@ -77,12 +77,36 @@ def test_one_torch_schema_dispatches_both_output_contracts(monkeypatch):
     monkeypatch.setattr(runtime, "allocate_output", lambda _: pytest.fail("fake out allocated a device buffer"))
     call = {name: value.to("meta") if isinstance(value, torch.Tensor) else value
             for name, value in arguments(return_score=False).items()}
-    for enabled, shapes in ((False, [(0,), (1, 32, 512)]), (True, [(0,), (1, 32, 520), (1, 32)])):
+    for enabled, shapes in ((False, [(0,), (1, 32, 512), (0,)]), (True, [(0,), (1, 32, 520), (1, 32)])):
         outputs = op(**call, return_indices=enabled, out=[])
         assert [tuple(t.shape) for t in outputs] == shapes
-        assert op(**call, return_indices=enabled, out=outputs) == []
+        provided = outputs if enabled else outputs[:2]
+        placeholders = op(**call, return_indices=enabled, out=provided)
+        assert [t.numel() for t in placeholders] == [0, 0, 0]
         with pytest.raises(ValueError, match="pair or triple"):
-            op(**call, return_indices=enabled, out=outputs[:-1])
+            op(**call, return_indices=enabled, out=provided[:-1])
+
+
+def test_one_torch_schema_supports_functionalization(monkeypatch):
+    from flashinfer.operators import runtime
+
+    def fake_execution(name, arguments, **options):
+        _, invocation = runtime.metadata(name, arguments)
+        if arguments["out"] is None:
+            return tuple(runtime.allocate_output(spec).zero_() for spec in invocation.outputs)
+        for output in arguments["out"]:
+            output.zero_()
+
+    monkeypatch.setattr(runtime, "execute", fake_execution)
+    (declaration,) = torch_declarations()
+    op = torch.library.custom_op("flashinfer_irs_test::index_region_score_aot", declaration.device_impl,
+                                 mutates_args=declaration.mutates_args, schema=declaration.schema)
+    op.register_fake(declaration.meta_impl)
+    call = arguments(return_score=False)
+    for enabled, provided in ((False, []), (True, []),
+                              (True, [torch.empty(0), torch.empty((1, 32, 520), dtype=torch.int32),
+                                      torch.empty((1, 32), dtype=torch.int32)])):
+        torch.library.opcheck(op, (), dict(call, return_indices=enabled, out=provided))
 
 
 def test_fused_out_rejects_alias_overlapping_strided_score():

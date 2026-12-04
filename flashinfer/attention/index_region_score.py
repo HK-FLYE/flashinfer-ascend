@@ -31,7 +31,9 @@ def index_region_score(query, weights, key_summary, *, actual_kv_lengths=None,
         raise ValueError("out must provide the returned pair or triple")
     outputs = torch.ops.flashinfer.index_region_score(
         query, weights, key_summary, return_indices=return_indices, out=[] if out is None else out, **options)
-    return tuple(outputs if out is None else out)
+    if out is not None:
+        return tuple(out)
+    return outputs if return_indices else outputs[:2]
 
 
 __all__ = ["index_region_score"]

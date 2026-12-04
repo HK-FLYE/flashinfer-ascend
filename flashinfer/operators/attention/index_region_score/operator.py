@@ -117,7 +117,7 @@ _TORCH_SCHEMA = (
     "Tensor? block_table=None, Tensor? cu_seq_lens=None, int mask_mode=0, float head_scale=1.0, "
     "int cache_mode=0, int max_region_len=-1, int region_size=8, int top_k=512, int sort_mode=0, "
     "bool return_score=True, bool return_indices=False, *, "
-    "str? backend=None, str? kernel_id=None) -> Tensor[]"
+    "str? backend=None, str? kernel_id=None) -> (Tensor, Tensor, Tensor)"
 )
 
 
@@ -140,11 +140,12 @@ def _torch_call(query, weights, key_summary, out, actual_kv_lengths=None, block_
             fake("index_region_score", arguments)
         else:
             execute("index_region_score", arguments, strided_out=return_indices)
-        # The Python facade returns its supplied buffers. Custom op results cannot alias inputs.
-        return []
+        # The facade returns its supplied buffers. Torch functionalization
+        # requires a fixed tuple of non-aliasing Tensor results.
+        return tuple(out[1].new_empty((0,)) for _ in range(3))
     arguments["out"] = None
     score, ids, idx, counts = (fake if metadata_only else execute)("index_region_score", arguments)
-    return [score, idx, counts] if return_indices else [score, ids]
+    return score, idx if return_indices else ids, counts
 
 
 def torch_declarations():
