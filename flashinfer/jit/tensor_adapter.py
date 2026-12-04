@@ -12,17 +12,22 @@ from threading import RLock
 from flashinfer.runtime import SchemaError
 
 
-def _reject_output_overlap(parameters, tensors):
+def _reject_output_overlap(parameters, tensors, *, strided=False):
+    def byte_range(tensor):
+        start = tensor.data_ptr()
+        elements = tensor.numel()
+        if strided and elements and not tensor.is_contiguous():
+            elements = 1 + sum((size - 1) * stride for size, stride in zip(tensor.shape, tensor.stride()))
+        return start, start + elements * tensor.element_size()
+
     for output_index, (parameter, output) in enumerate(zip(parameters, tensors)):
-        if parameter.role != "output":
+        if parameter.role != "output" or output is None:
             continue
-        out_lo = output.data_ptr()
-        out_hi = out_lo + output.numel() * output.element_size()
+        out_lo, out_hi = byte_range(output)
         for tensor_index, tensor in enumerate(tensors):
             if tensor_index == output_index or tensor is None:
                 continue
-            lo = tensor.data_ptr()
-            hi = lo + tensor.numel() * tensor.element_size()
+            lo, hi = byte_range(tensor)
             if max(lo, out_lo) < min(hi, out_hi):
                 raise ValueError("output tensors must not overlap other arguments")
 

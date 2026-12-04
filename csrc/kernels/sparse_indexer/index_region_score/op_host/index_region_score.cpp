@@ -3,13 +3,45 @@
  * Licensed under CANN Open Software License Agreement Version 2.0.
  */
 #include "register/op_def_registry.h"
+#include "register/op_impl_registry.h"
 #include "host_checks.h"
+#include "selection_outputs.h"
 #include <algorithm>
 #include <limits>
 #include "arch35/key_layout.h"
 
 namespace ops {
 namespace {
+static ge::graphStatus InferSelectionOutputs(gert::InferShapeContext *context,
+    const gert::Shape &query, int64_t topK)
+{
+    auto *ids = context->GetOutputShape(1);
+    auto *index = context->GetOutputShape(2);
+    auto *counts = context->GetOutputShape(3);
+    OP_CHECK_NULL_WITH_CONTEXT(context, ids);
+    const bool gbsa = IndexerRegionScoreHost::HasSelectionOutput(index);
+    OP_CHECK_IF(gbsa != IndexerRegionScoreHost::HasSelectionOutput(counts),
+                OP_LOGE(context, "GBSA indices and counts must be supplied together"),
+                return ge::GRAPH_FAILED);
+    const auto setShape = [&](gert::Shape &shape, int64_t width) {
+        shape.SetDimNum(width == 0 ? 2U : 3U);
+        shape.SetDim(0, query.GetDim(1));
+        shape.SetDim(1, query.GetDim(0));
+        if (width != 0) {
+            shape.SetDim(2, width);
+        }
+    };
+    if (gbsa) {
+        ids->SetDimNum(1);
+        ids->SetDim(0, 1);
+        setShape(*index, IndexerRegionScoreHost::GbsaIndexWidth(topK));
+        setShape(*counts, 0);
+    } else {
+        setShape(*ids, topK);
+    }
+    return ge::GRAPH_SUCCESS;
+}
+
 static ge::graphStatus ResolvePagedOutputExtent(gert::InferShapeContext *context,
     const gert::RuntimeAttrs *attrs, const gert::Shape *query, int64_t &maxRegions)
 {
@@ -94,13 +126,7 @@ static ge::graphStatus InferShapeIndexerRegionScore(gert::InferShapeContext *con
         output->SetDim(1, query->GetDim(0));
         output->SetDim(2, outputRegions);
         if (topkOnly) { output->SetDimNum(1); output->SetDim(0, 1); }
-        gert::Shape *selectedRegionIds = context->GetOutputShape(1);
-        OP_CHECK_NULL_WITH_CONTEXT(context, selectedRegionIds);
-        selectedRegionIds->SetDimNum(3);
-        selectedRegionIds->SetDim(0, query->GetDim(1));
-        selectedRegionIds->SetDim(1, query->GetDim(0));
-        selectedRegionIds->SetDim(2, *topK);
-        return ge::GRAPH_SUCCESS;
+        return InferSelectionOutputs(context, *query, *topK);
     }
     const gert::Shape *keySummary = context->GetInputShape(2);
     OP_CHECK_NULL_WITH_CONTEXT(context, keySummary);
@@ -123,13 +149,7 @@ static ge::graphStatus InferShapeIndexerRegionScore(gert::InferShapeContext *con
     output->SetDim(1, query->GetDim(0));
     output->SetDim(2, outputRegions);
     if (topkOnly) { output->SetDimNum(1); output->SetDim(0, 1); }
-    gert::Shape *selectedRegionIds = context->GetOutputShape(1);
-    OP_CHECK_NULL_WITH_CONTEXT(context, selectedRegionIds);
-    selectedRegionIds->SetDimNum(3);
-    selectedRegionIds->SetDim(0, query->GetDim(1));
-    selectedRegionIds->SetDim(1, query->GetDim(0));
-    selectedRegionIds->SetDim(2, *topK);
-    return ge::GRAPH_SUCCESS;
+    return InferSelectionOutputs(context, *query, *topK);
 }
 
 static ge::graphStatus InferDataTypeIndexerRegionScore(gert::InferDataTypeContext *context)
@@ -139,6 +159,8 @@ static ge::graphStatus InferDataTypeIndexerRegionScore(gert::InferDataTypeContex
     }
     context->SetOutputDataType(0, ge::DT_FLOAT);
     context->SetOutputDataType(1, ge::DT_INT32);
+    context->SetOutputDataType(2, ge::DT_INT32);
+    context->SetOutputDataType(3, ge::DT_INT32);
     return ge::GRAPH_SUCCESS;
 }
 
@@ -150,9 +172,9 @@ ge::graphStatus FiIndexerRegionScoreTiling(gert::TilingContext *context);
 }
 
 namespace ops {
-class FiIndexerRegionScore : public OpDef {
+class FiIndexerRegionScoreV2 : public OpDef {
 public:
-    explicit FiIndexerRegionScore(const char *name) : OpDef(name)
+    explicit FiIndexerRegionScoreV2(const char *name) : OpDef(name)
     {
         this->Input("query")
             .ParamType(REQUIRED).DataType({ge::DT_FLOAT8_E4M3FN, ge::DT_FLOAT8_E4M3FN, ge::DT_FLOAT8_E4M3FN,
@@ -174,6 +196,10 @@ public:
             .ParamType(REQUIRED).DataTypeList({ge::DT_FLOAT}).FormatList({ge::FORMAT_ND});
         this->Output("selected_region_ids")
             .ParamType(REQUIRED).DataTypeList({ge::DT_INT32}).FormatList({ge::FORMAT_ND});
+        this->Output("gbsa_idx")
+            .ParamType(OPTIONAL).DataTypeList({ge::DT_INT32}).FormatList({ge::FORMAT_ND});
+        this->Output("gbsa_counts")
+            .ParamType(OPTIONAL).DataTypeList({ge::DT_INT32}).FormatList({ge::FORMAT_ND});
 
         this->Attr("mask_mode").AttrType(OPTIONAL).Int(0);
         this->Attr("head_scale").AttrType(OPTIONAL).Float(1.0F);
@@ -209,5 +235,5 @@ public:
         this->AICore().SetTiling(optiling::FiIndexerRegionScoreTiling).AddConfig("ascend950", config);
     }
 };
-OP_ADD(FiIndexerRegionScore);
+OP_ADD(FiIndexerRegionScoreV2);
 } // namespace ops

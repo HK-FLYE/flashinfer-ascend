@@ -7,6 +7,7 @@
 #include "key_layout.h"
 #include <limits>
 #include "../host_checks.h"
+#include "../selection_outputs.h"
 #include "register/op_impl_registry.h"
 #include "tiling/platform/platform_ascendc.h"
 #include "../../include/arch35/tiling_data_def.h"
@@ -87,21 +88,6 @@ ge::graphStatus ValidatePagedLengths(gert::TilingContext *context, int64_t maskM
     return ge::GRAPH_SUCCESS;
 }
 
-ge::graphStatus ValidatePagedSelectedOutput(gert::TilingContext *context, int64_t topK, int64_t groups, int64_t totalTokens, bool topkOnly = false)
-{
-    (void)topkOnly;
-    const gert::StorageShape *selected = context->GetOutputShape(1);
-    OP_CHECK_IF(selected == nullptr,
-                OP_LOGE(context, "selected_region_ids output is required"),
-                return ge::GRAPH_FAILED);
-    const auto &ids = selected->GetOriginShape();
-    OP_CHECK_IF(ids.GetDimNum() != 3 || ids.GetDim(0) != groups ||
-                    ids.GetDim(1) != totalTokens || ids.GetDim(2) != topK,
-                OP_LOGE(context, "selected_region_ids must be [G,T,top_k]"),
-                return ge::GRAPH_FAILED);
-    return ge::GRAPH_SUCCESS;
-}
-
 ge::graphStatus ValidatePagedRegionExtent(gert::TilingContext *context, int64_t maskMode, int64_t summariesPerCachePage,
     int64_t maxRegionLen, int64_t regionSize, int64_t pageCols,
     const gert::Shape &out, int64_t groups, int64_t totalTokens, bool topkOnly)
@@ -122,7 +108,7 @@ ge::graphStatus ValidatePagedRegionExtent(gert::TilingContext *context, int64_t 
 
 ge::graphStatus ConfigurePagedSelectionWorkspace(gert::TilingContext *context, int64_t topK,
     uint64_t selectedRows, uint32_t usedCubeCores, size_t libApiWorkspace,
-    size_t *workspace, IndexerRegionScorePaged::PagedTilingData &data)
+    size_t *workspace, IndexerRegionScorePaged::PagedTilingData &data, bool gbsa)
 {
     uint32_t rowsPerStoreUnit = 1U;
     while ((rowsPerStoreUnit * topK) % 8 != 0) {
@@ -131,7 +117,7 @@ ge::graphStatus ConfigurePagedSelectionWorkspace(gert::TilingContext *context, i
     constexpr uint64_t kSelectionScratchCapBytes = 16ULL * 1024ULL * 1024ULL;
     const uint64_t paddedK = (static_cast<uint64_t>(topK) + 7U) / 8U * 8U;
     const uint64_t scratchBytesPerRow = paddedK * sizeof(int32_t);
-    const bool useAlignedSelection = rowsPerStoreUnit > 1U &&
+    const bool useAlignedSelection = !gbsa && rowsPerStoreUnit > 1U &&
         (selectedRows + rowsPerStoreUnit - 1U) / rowsPerStoreUnit <
             static_cast<uint64_t>(usedCubeCores) * 2U &&
         selectedRows <= kSelectionScratchCapBytes / scratchBytesPerRow;
@@ -282,7 +268,9 @@ ge::graphStatus IndexerRegionScorePagedTiling(gert::TilingContext *context)
     OP_CHECK_IF(out.GetDimNum() == 3 && out.GetDim(2) > UINT32_MAX,
                 OP_LOGE(context, "TopK output score stride exceeds uint32"),
                 return ge::GRAPH_FAILED);
-    if (ValidatePagedSelectedOutput(context, *topK, groups, totalTokens, topkOnly) != ge::GRAPH_SUCCESS) {
+    bool gbsa = false;
+    if (IndexerRegionScoreHost::ValidateSelectionOutputs(
+            context, *maskMode, *topK, groups, totalTokens, gbsa) != ge::GRAPH_SUCCESS) {
         return ge::GRAPH_FAILED;
     }
     if (ValidatePagedRegionExtent(context, *maskMode, summariesPerCachePage, *maxRegionLen, *regionSize, pageCols, out, groups, totalTokens, topkOnly) != ge::GRAPH_SUCCESS) {
@@ -469,7 +457,7 @@ ge::graphStatus IndexerRegionScorePagedTiling(gert::TilingContext *context)
         static_cast<uint64_t>(out.GetDim(2));
     data.outputStrideGroup = static_cast<uint64_t>(data.totalTokens) * data.outputStrideToken;
     data.regionSize = static_cast<uint32_t>(*regionSize);
-    if (!topkOnly && ConfigurePagedSelectionWorkspace(context, *topK, static_cast<uint64_t>(groups) * totalTokens, usedCubeCores, platform.GetLibApiWorkSpaceSize(), workspace, data) != ge::GRAPH_SUCCESS) {
+    if (!topkOnly && ConfigurePagedSelectionWorkspace(context, *topK, static_cast<uint64_t>(groups) * totalTokens, usedCubeCores, platform.GetLibApiWorkSpaceSize(), workspace, data, gbsa) != ge::GRAPH_SUCCESS) {
         return ge::GRAPH_FAILED;
     }
     if (topkOnly) {
@@ -477,7 +465,8 @@ ge::graphStatus IndexerRegionScorePagedTiling(gert::TilingContext *context)
         OP_CHECK_IF(!IndexerRegionScoreHost::PlanBoundedScoreWorkspace(
                         IndexerRegionScoreHost::kTopKOnlyWorkspaceBudgetBytes, platform.GetLibApiWorkSpaceSize(), 0U,
                         data.groups, data.totalTokens, data.seqK,
-                        static_cast<uint32_t>(*topK), qMicroTile, data.numRequests, usedCubeCores, bounded),
+                        static_cast<uint32_t>(gbsa ? IndexerRegionScoreHost::GbsaIndexWidth(*topK) : *topK),
+                        qMicroTile, data.numRequests, usedCubeCores, bounded),
                     OP_LOGE(context, "internal workspace budget cannot fit the minimum TopK-only batch"),
                     return ge::GRAPH_FAILED);
         data.batchTokens = bounded.batchTokens;
@@ -487,8 +476,11 @@ ge::graphStatus IndexerRegionScorePagedTiling(gert::TilingContext *context)
         data.outputStrideGroup = uint64_t(data.batchTokens) * bounded.regionStride;
         data.selectionConfig = static_cast<uint32_t>(*topK) |
             IndexerRegionScore::kSelectionRegionIdOrder |
-            (static_cast<uint32_t>(*topK % 8 != 0) << 17U);
+            (static_cast<uint32_t>(!gbsa && *topK % 8 != 0) << 17U);
         workspace[0] = static_cast<size_t>(bounded.totalBytes);
+    }
+    if (gbsa) {
+        data.selectionConfig |= IndexerRegionScore::kSelectionGbsaOutput;
     }
     if (!topkOnly) {
         const uint64_t planBytes = IndexerRegionScore::ScorePlanWorkspaceBytes(data.numRequests, usedCubeCores, data.totalTokens, data.batchTokens);

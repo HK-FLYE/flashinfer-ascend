@@ -68,7 +68,7 @@ struct SelectionWorkspace {
     static constexpr uint32_t kOrderIds = AlignUp(
         kOrdinaryIds > WidePrefixWorkspace::kBytes ? kOrdinaryIds : WidePrefixWorkspace::kBytes,
         kDmaBlockBytes);
-    static constexpr uint32_t kBytes = AlignUp(kOrderIds + kMaxTopK * sizeof(uint32_t), kWorkspaceAlignment);
+    static constexpr uint32_t kBytes = AlignUp(kOrderIds + (kMaxTopK + 8U) * sizeof(uint32_t), kWorkspaceAlignment);
 };
 static_assert(SelectionWorkspace::kOrderIds >=
     SelectionWorkspace::kOrdinaryIds + kMaxTopK * sizeof(uint32_t));
@@ -508,18 +508,21 @@ public:
                                 uint32_t numRequests,
                                 uint32_t usedCubeCores, TPipe *pipe,
                                 bool alignedSelection = false,
-                                uint32_t batchBegin = 0U, uint32_t batchCount = 0U)
+                                uint32_t batchBegin = 0U, uint32_t batchCount = 0U,
+                                GM_ADDR gbsaIdx = nullptr)
     {
         groups_ = groups;
         totalTokens_ = tokens;
         tokens_ = batchCount != 0U ? batchCount : tokens;
         batchBegin_ = batchBegin;
-        batchScratch_ = alignedSelection && batchCount != 0U;
+        gbsaOutput_ = gbsaIdx != nullptr;
+        batchScratch_ = !gbsaOutput_ && alignedSelection && batchCount != 0U;
         scoreStrideGroup_ = scoreStrideGroup;
         scoreStrideToken_ = scoreStrideToken;
         maxRegionLen_ = Min(maxRegionLen, rout);
         topK_ = topK;
-        selectedStride_ = alignedSelection ? (topK + 7U) / 8U * 8U : topK;
+        selectedStride_ = gbsaOutput_ ? AlignUp(topK + 1U, 8U) :
+            (alignedSelection ? AlignUp(topK, 8U) : topK);
         maskMode_ = maskMode;
         regionSize_ = regionSize;
         numRequests_ = numRequests;
@@ -527,7 +530,10 @@ public:
         usedCubeCores_ = usedCubeCores;
         pipe_ = pipe;
         scores_.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(scores));
-        selectedIds_.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(selectedIds));
+        selectedIds_.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(gbsaOutput_ ? gbsaIdx : selectedIds));
+        if (gbsaOutput_) {
+            counts_ = reinterpret_cast<__gm__ int32_t *>(selectedIds);
+        }
         if (maskMode_ == 3U) {
             actualKvLengths_ = reinterpret_cast<__gm__ int32_t *>(actualKvLengths);
             cuSeqLens_ = reinterpret_cast<__gm__ int32_t *>(cuSeqLens);
@@ -565,12 +571,41 @@ private:
 
     __aicore__ inline void ProcessRows(const RowPartition &partition)
     {
+        const auto firstIds = orderIndices_;
+        auto nextIds = firstIds;
+        // Amortize the extra UB slice over two steady-state writes between fill and drain.
+        constexpr uint32_t kMinimumPipelinedRows = 4U;
+        const uint64_t lastRequiredUnit = partition.worker +
+            static_cast<uint64_t>(kMinimumPipelinedRows - 1U) * partition.workerCount;
+        overlapGbsaStores_ = gbsaOutput_ && topK_ % 64U == 0U &&
+            2U * selectedStride_ <= kMaxTopK + 8U &&
+            lastRequiredUnit < partition.rowUnits;
+        if (overlapGbsaStores_) {
+            nextIds = firstIds[selectedStride_];
+        }
         for (uint64_t unit = partition.worker; unit < partition.rowUnits; unit += partition.workerCount) {
             const uint64_t begin = unit * partition.rowsPerUnit;
             const uint64_t end = Min(static_cast<uint32_t>(partition.rows - begin), partition.rowsPerUnit) + begin;
             for (uint64_t row = begin; row < end; ++row) {
                 ProcessRow(static_cast<uint32_t>(row));
+                if (overlapGbsaStores_) {
+                    const auto written = orderIndices_;
+                    orderIndices_ = nextIds;
+                    nextIds = written;
+                }
             }
+        }
+        FinishGbsaWrites();
+        orderIndices_ = firstIds;
+    }
+
+    __aicore__ inline void FinishGbsaWrites() const
+    {
+        if (gbsaOutput_) {
+            if (gbsaStorePending_) {
+                WaitFlag<HardEvent::MTE3_S>(EVENT_ID0);
+            }
+            DataSyncBarrier<MemDsbT::DDR>();
         }
     }
 
@@ -586,7 +621,7 @@ private:
         partition.rowUnits = (partition.rows + partition.rowsPerUnit - 1U) / partition.rowsPerUnit;
         partition.workerCount = SelectionWorkerCount(partition.rowUnits);
         partition.worker = GetBlockIdx();
-        return partition.worker < partition.workerCount;
+        return partition.worker < partition.workerCount && partition.worker < partition.rowUnits;
     }
 
     __aicore__ inline uint32_t SelectionWorkerCount(uint64_t rowUnits) const
@@ -643,9 +678,12 @@ private:
         }
         const int64_t position = cachedFirstPosition_ + (localToken < 0 ? 0 : localToken);
         if (position <= 0 || regionSize_ == 0U) {
+            cachedCurrentRegion_ = regionSize_ == 0U ? 0 : static_cast<int32_t>(
+                position / regionSize_ - (position < 0 && position % regionSize_ != 0));
             return 0U;
         }
         const uint64_t visible = static_cast<uint64_t>(position) / regionSize_;
+        cachedCurrentRegion_ = static_cast<int32_t>(visible);
         return visible >= maxRegionLen_ ? maxRegionLen_ : static_cast<uint32_t>(visible);
     }
 
@@ -1191,12 +1229,28 @@ private:
         if (selectionOutput_ == SelectionOutput::ConsecutiveIds) {
             ArithProgression<int32_t>(orderIndices_.ReinterpretCast<int32_t>(), 0, 1, topK_);
         }
-        if (selectionOutput_ == SelectionOutput::ConsecutiveIds ||
-            selectionOutput_ == SelectionOutput::AscendingIds) {
+        const bool idsFromVector = selectionOutput_ == SelectionOutput::ConsecutiveIds ||
+            selectionOutput_ == SelectionOutput::AscendingIds;
+        if (!idsFromVector) {
+            SortIds(retained);
+        }
+        if (gbsaOutput_) {
+            auto ids = orderIndices_.ReinterpretCast<int32_t>();
+            const bool alignedTail = idsFromVector && topK_ % 64U == 0U;
+            if (idsFromVector) {
+                if (alignedTail) {
+                    Duplicate(ids[topK_], -1, selectedStride_ - topK_);
+                }
+                SetFlag<HardEvent::V_S>(EVENT_ID0);
+                WaitFlag<HardEvent::V_S>(EVENT_ID0);
+            }
+            StoreGbsa(row, ids, cachedCurrentRegion_, alignedTail);
+            return;
+        }
+        if (idsFromVector) {
             SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
             WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
         } else {
-            SortIds(retained);
             SetFlag<HardEvent::S_MTE3>(EVENT_ID0);
             WaitFlag<HardEvent::S_MTE3>(EVENT_ID0);
         }
@@ -1204,6 +1258,50 @@ private:
         DataCopyPad(selectedIds_[SelectedOffset(row)], orderIndices_.ReinterpretCast<int32_t>(), copy);
         SetFlag<HardEvent::MTE3_S>(EVENT_ID0);
         WaitFlag<HardEvent::MTE3_S>(EVENT_ID0);
+    }
+
+    __aicore__ inline void StoreGbsa(uint32_t row, LocalTensor<int32_t> ids, int32_t current, bool tailPadded)
+    {
+        uint32_t live = topK_;
+        if (ids.GetValue(topK_ - 1U) == -1) {
+            uint32_t begin = 0U;
+            while (begin < live) {
+                const uint32_t middle = begin + (live - begin) / 2U;
+                if (ids.GetValue(middle) == -1) {
+                    live = middle;
+                } else {
+                    begin = middle + 1U;
+                }
+            }
+        }
+        uint64_t globalRow = static_cast<uint64_t>(row) + batchBegin_;
+        if (groups_ > 1U && tokens_ != totalTokens_) {
+            globalRow += static_cast<uint64_t>(row / tokens_) * (totalTokens_ - tokens_);
+        }
+        if (!tailPadded) {
+            for (uint32_t column = topK_; column < selectedStride_; ++column) {
+                ids.SetValue(column, -1);
+            }
+        }
+        ids.SetValue(live, current);
+        // The previous row used the other UB slice. Retire its DMA before
+        // issuing the next write so that only one completion event is live.
+        if (gbsaStorePending_) {
+            WaitFlag<HardEvent::MTE3_S>(EVENT_ID0);
+        }
+        SetFlag<HardEvent::S_MTE3>(EVENT_ID0);
+        WaitFlag<HardEvent::S_MTE3>(EVENT_ID0);
+        DataCopyExtParams copy{1U, selectedStride_ * static_cast<uint32_t>(sizeof(int32_t)), 0U, 0U, 0U};
+        DataCopyPad(selectedIds_[globalRow * selectedStride_], ids, copy);
+        SetFlag<HardEvent::MTE3_S>(EVENT_ID0);
+        // Each row owns one int32; bypass DCache avoids sharing cached lines
+        // between the AIVs that own adjacent rows.
+        WriteGmBypassDCache(counts_ + globalRow, static_cast<int32_t>(live + 1U));
+        if (overlapGbsaStores_) {
+            gbsaStorePending_ = true;
+        } else {
+            WaitFlag<HardEvent::MTE3_S>(EVENT_ID0);
+        }
     }
 
     __aicore__ inline void ProcessRow(uint32_t row)
@@ -1239,6 +1337,9 @@ private:
     uint32_t totalTokens_ = 0U;
     uint32_t batchBegin_ = 0U;
     bool batchScratch_ = false;
+    bool gbsaOutput_ = false;
+    bool overlapGbsaStores_ = false;
+    bool gbsaStorePending_ = false;
     uint32_t groups_ = 0U;
     uint32_t tokens_ = 0U;
     uint64_t scoreStrideGroup_ = 0U;
@@ -1255,10 +1356,12 @@ private:
     TBuf<TPosition::VECCALC> ub_;
     GlobalTensor<float> scores_;
     GlobalTensor<int32_t> selectedIds_;
+    __gm__ int32_t *counts_ = nullptr;
     __gm__ int32_t *actualKvLengths_ = nullptr;
     __gm__ int32_t *cuSeqLens_ = nullptr;
     mutable uint32_t cachedRequest_ = 0U;
     mutable int64_t cachedFirstPosition_ = 0;
+    mutable int32_t cachedCurrentRegion_ = 0;
     LocalTensor<float> score_, sortTmp_, chunkSorted_, retained_, merge_, orderValues_;
     LocalTensor<uint32_t> index_, orderIndices_;
 };
@@ -1276,6 +1379,7 @@ struct IdCompactBatchPolicy {
         uint64_t scoreOffset;
         uint32_t row;
         uint32_t history;
+        int32_t currentRegion;
     };
     struct UnderKBatch {
         UnderKBatchRow rows[kUnderKBatchCapacity];
@@ -1291,8 +1395,7 @@ struct IdCompactBatchPolicy {
         if (!selector.PrepareRows(partition)) {
             return;
         }
-        const uint64_t ownedUnits = partition.worker < partition.rowUnits
-            ? 1U + (partition.rowUnits - 1U - partition.worker) / partition.workerCount : 0U;
+        const uint64_t ownedUnits = 1U + (partition.rowUnits - 1U - partition.worker) / partition.workerCount;
         const uint32_t savedRequest = selector.cachedRequest_;
         const int64_t savedFirstPosition = selector.cachedFirstPosition_;
         bool allLegacy = false;
@@ -1355,14 +1458,14 @@ struct IdCompactBatchPolicy {
                 batch.request = request;
                 batch.rows[batch.count++] = {
                     selector.ScoreOffset(group, token),
-                    static_cast<uint32_t>(row), history};
+                    static_cast<uint32_t>(row), history, selector.cachedCurrentRegion_};
                 if (batch.count == kUnderKBatchCapacity) {
                     Flush(selector, batch);
                 }
             }
         }
         Flush(selector, batch);
-
+        selector.FinishGbsaWrites();
     }
 
     __aicore__ static inline void Flush(Selector &selector, UnderKBatch &batch)
@@ -1371,6 +1474,7 @@ struct IdCompactBatchPolicy {
             return;
         }
         LocalTensor<uint8_t> base = selector.ub_.Get<uint8_t>();
+        const uint32_t idSlotElements = kUnderKSlotElements + (selector.gbsaOutput_ ? 8U : 0U);
         for (uint32_t slot = 0U; slot < batch.count; ++slot) {
             const uint32_t history = batch.rows[slot].history;
             if (history != 0U) {
@@ -1383,30 +1487,39 @@ struct IdCompactBatchPolicy {
         SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
         WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
         for (uint32_t slot = 0U; slot < batch.count; ++slot) {
-            LocalTensor<uint32_t> ids = base[SelectionWorkspace::kOrderIds + slot * kUnderKSlotElements * sizeof(uint32_t)].ReinterpretCast<uint32_t>();
-            Duplicate(ids, 0xffffffffU, kUnderKSlotElements);
+            LocalTensor<uint32_t> ids = base[SelectionWorkspace::kOrderIds + slot * idSlotElements * sizeof(uint32_t)].ReinterpretCast<uint32_t>();
+            Duplicate(ids, 0xffffffffU, idSlotElements);
         }
         PipeBarrier<PIPE_V>();
         for (uint32_t slot = 0U; slot < batch.count; ++slot) {
             if (batch.rows[slot].history != 0U) {
                 CompactValidIds<float>(
-                    reinterpret_cast<__ubuf__ uint32_t *>(base[SelectionWorkspace::kOrderIds + slot * kUnderKSlotElements * sizeof(uint32_t)].GetPhyAddr()),
+                    reinterpret_cast<__ubuf__ uint32_t *>(base[SelectionWorkspace::kOrderIds + slot * idSlotElements * sizeof(uint32_t)].GetPhyAddr()),
                     reinterpret_cast<__ubuf__ float *>(base[SelectionWorkspace::kSort + slot * kUnderKSlotElements * sizeof(float)].GetPhyAddr()),
                     batch.rows[slot].history, kInvalidScore);
             }
         }
-        SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
-        WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
+        if (selector.gbsaOutput_) {
+            SetFlag<HardEvent::V_S>(EVENT_ID0);
+            WaitFlag<HardEvent::V_S>(EVENT_ID0);
+        } else {
+            SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
+            WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
+        }
         DataCopyExtParams copy{1U, static_cast<uint32_t>(selector.topK_ * sizeof(int32_t)), 0U, 0U, 0U};
         for (uint32_t slot = 0U; slot < batch.count; ++slot) {
-            LocalTensor<int32_t> ids = base[SelectionWorkspace::kOrderIds + slot * kUnderKSlotElements * sizeof(uint32_t)].ReinterpretCast<int32_t>();
-            DataCopyPad(selector.selectedIds_[selector.SelectedOffset(batch.rows[slot].row)],
-                        ids, copy);
+            LocalTensor<int32_t> ids = base[SelectionWorkspace::kOrderIds + slot * idSlotElements * sizeof(uint32_t)].ReinterpretCast<int32_t>();
+            if (selector.gbsaOutput_) {
+                selector.StoreGbsa(batch.rows[slot].row, ids, batch.rows[slot].currentRegion, true);
+            } else {
+                DataCopyPad(selector.selectedIds_[selector.SelectedOffset(batch.rows[slot].row)], ids, copy);
+            }
         }
-        SetFlag<HardEvent::MTE3_S>(EVENT_ID0);
-        WaitFlag<HardEvent::MTE3_S>(EVENT_ID0);
+        if (!selector.gbsaOutput_) {
+            SetFlag<HardEvent::MTE3_S>(EVENT_ID0);
+            WaitFlag<HardEvent::MTE3_S>(EVENT_ID0);
+        }
         batch.count = 0U;
-
     }
 };
 
@@ -1418,7 +1531,8 @@ __aicore__ __attribute__((noinline)) static void RunIdCompactBatch(GM_ADDR score
                             uint32_t maskMode, uint32_t regionSize,
                             uint32_t numRequests, uint32_t usedCubeCores,
                             TPipe *pipe, bool alignedSelection = false,
-                            uint32_t batchBegin = 0U, uint32_t batchCount = 0U)
+                            uint32_t batchBegin = 0U, uint32_t batchCount = 0U,
+                            GM_ADDR gbsaIdx = nullptr)
 {
     if ASCEND_IS_AIC {
         return;
@@ -1427,7 +1541,7 @@ __aicore__ __attribute__((noinline)) static void RunIdCompactBatch(GM_ADDR score
     selector.Init(scores, actualKvLengths, cuSeqLens, selectedIds,
                   groups, tokens, scoreStrideGroup, scoreStrideToken, rout,
                   maxRegionLen, topK, maskMode, regionSize,
-                  numRequests, usedCubeCores, pipe, alignedSelection, batchBegin, batchCount);
+                  numRequests, usedCubeCores, pipe, alignedSelection, batchBegin, batchCount, gbsaIdx);
     IdCompactBatchPolicy::Process(selector);
 }
 
@@ -1443,7 +1557,8 @@ __aicore__ inline void Run(GM_ADDR scores, GM_ADDR actualKvLengths,
                             uint32_t maskMode, uint32_t regionSize,
                             uint32_t numRequests, uint32_t usedCubeCores,
                             TPipe *pipe, bool alignedSelection = false,
-                            uint32_t batchBegin = 0U, uint32_t batchCount = 0U)
+                            uint32_t batchBegin = 0U, uint32_t batchCount = 0U,
+                            GM_ADDR gbsaIdx = nullptr)
 {
     if ASCEND_IS_AIC {
         return;
@@ -1452,7 +1567,7 @@ __aicore__ inline void Run(GM_ADDR scores, GM_ADDR actualKvLengths,
     selector.Init(scores, actualKvLengths, cuSeqLens, selectedIds,
                   groups, tokens, scoreStrideGroup, scoreStrideToken, rout,
                   maxRegionLen, topK, maskMode, regionSize,
-                  numRequests, usedCubeCores, pipe, alignedSelection, batchBegin, batchCount);
+                  numRequests, usedCubeCores, pipe, alignedSelection, batchBegin, batchCount, gbsaIdx);
     selector.Process();
 }
 

@@ -65,7 +65,7 @@ IMPLEMENTATION = _IndexRegionScoreImplementation(
     build=BuildConfig(
         device="op_kernel/indexer_region_score.cpp",
         host=("op_host/index_region_score.cpp", "op_host/indexer_region_score_tiling.cpp"),
-        op_type="FiIndexerRegionScore",
+        op_type="FiIndexerRegionScoreV2",
         device_entry="fi_indexer_region_score",
         tiling="FiIndexerRegionScoreTiling",
         includes=("op_kernel", "op_host", "include"),
@@ -86,7 +86,10 @@ IMPLEMENTATION = _IndexRegionScoreImplementation(
             TensorParameter("cu_seq_lens", "input", "int32", ("N_PLUS_ONE",), optional=True),
             TensorParameter("output", "output", "float32", ("G", "T", "R_OUT"),
                             shape_alternatives=((1,),)),
-            TensorParameter("selected_region_ids", "output", "int32", ("G", "T", "K")),
+            TensorParameter("selected_region_ids", "output", "int32", ("G", "T", "SELECTED_WIDTH"),
+                            shape_alternatives=((1,),)),
+            TensorParameter("gbsa_idx", "output", "int32", ("G", "T", "GBSA_WIDTH"), optional=True),
+            TensorParameter("gbsa_counts", "output", "int32", ("G", "T"), optional=True),
         ),
         dimensions=tuple(
             ShapeConstraint(name, minimum, maximum, multiple)
@@ -95,11 +98,12 @@ IMPLEMENTATION = _IndexRegionScoreImplementation(
                 ("D", 128, 256, 128), ("R", 1, 2**31 - 1, 1), ("R_OUT", 1, 2**32 - 1, 1),
                 ("P", 1, 2**32 - 1, 1), ("S", 1, 1024, 1), ("N", 1, 2**32 - 1, 1),
                 ("C", 1, 2**32 - 1, 1), ("N_PLUS_ONE", 2, 2**32, 1),
-                ("KEY_SPAN", 1, 2**63 - 1, 1), ("K", 1, 4096, 1),
+                ("KEY_SPAN", 1, 2**63 - 1, 1), ("SELECTED_WIDTH", 1, 4096, 1),
+                ("GBSA_WIDTH", 8, 4104, 8),
             )
         ),
         dtype_signatures=tuple(
-            (dtype, weights, dtype, "int32", "int32", "int32", "float32", "int32")
+            (dtype, weights, dtype, "int32", "int32", "int32", "float32", "int32", "int32", "int32")
             for dtype in QUERY_DTYPES for weights in WEIGHT_DTYPES
         ),
         attributes=(

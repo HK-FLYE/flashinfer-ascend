@@ -110,8 +110,8 @@ class TensorParameter:
                             or (isinstance(d, str) and _SYMBOL.fullmatch(d))) for d in self.shape)):
             raise SchemaError("tensor parameter shape requires positive dimensions or declared symbols")
         object.__setattr__(self, "shape", tuple(self.shape))
-        if type(self.optional) is not bool or self.optional and self.role != "input":
-            raise SchemaError("only input Tensor parameters may be optional")
+        if type(self.optional) is not bool:
+            raise SchemaError("Tensor parameter optional must be bool")
         if type(self.tensor_list) is not bool or self.device not in ("npu", "cpu"):
             raise SchemaError("Invalid ACLNN tensor list/device declaration")
         if self.tensor_list and self.native_conversions or self.device == "cpu" and self.role != "input":

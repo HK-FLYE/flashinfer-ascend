@@ -13,7 +13,9 @@ def direct_operator_binding(operator, capability, backend, kernel_id):
         declarations = tuple(operator.torch_declarations())
         name = "flashinfer::" + operator.name
         names = tuple(d.name for d in declarations)
-        if len(set(names)) != len(names) or name not in names or set(names) - {name, name + "_out"}:
+        functional = {name, *(name + "_" + variant for variant in operator.torch_variants)}
+        allowed = functional | {item + "_out" for item in functional}
+        if len(set(names)) != len(names) or not functional <= set(names) or set(names) - allowed:
             raise SchemaError("custom Torch declarations must identify the direct operator")
         schema = [(d.name, d.schema, d.mutates_args) for d in declarations]
     elif operator.schema and operator.public_entry is None:

@@ -1,5 +1,7 @@
 """Framework contracts for FlashInfer-compatible Attention on Ascend NPU."""
 
+from .index_region_score import index_region_score
+
 from .holistic import (
     AttentionOperatorRuntimeRegistrySnapshot,
     BatchAttention,
@@ -485,6 +487,7 @@ from .storage_lease import (
 )
 
 __all__ = [
+    "index_region_score",
     "ATTENTION_SCHEMA_VERSION",
     "ATTENTION_CORPUS_SCHEMA_VERSION",
     "ATTENTION_TRACE_SCHEMA_VERSION",

@@ -72,7 +72,7 @@ __aicore__ inline bool IsUniformRequestGrid(const DispatchShape &t, GM_ADDR cu, 
 template <typename CacheStrategy, typename MaskStrategy, typename SelectionStrategy>
 __aicore__ inline void RunWithStrategies(GM_ADDR query, GM_ADDR weights, GM_ADDR keySummary,
     GM_ADDR actualKvLengths, GM_ADDR pagedKeySummary, GM_ADDR blockTable, GM_ADDR cuSeqLens,
-    GM_ADDR output, GM_ADDR selectedRegionIds, GM_ADDR workspace, GM_ADDR tiling,
+    GM_ADDR output, GM_ADDR selectedRegionIds, GM_ADDR gbsaIdx, GM_ADDR workspace, GM_ADDR tiling,
     AscendC::TPipe *pipe)
 {
     DispatchShape decoded{};
@@ -117,7 +117,7 @@ __aicore__ inline void RunWithStrategies(GM_ADDR query, GM_ADDR weights, GM_ADDR
     if (direct) {
         RunGridWithStrategies<CacheStrategy, MaskStrategy, SelectionStrategy>(
             query, weights, keySummary, actualKvLengths, pagedKeySummary, blockTable,
-            cuSeqLens, output, selectedRegionIds, workspace, tiling, pipe);
+            cuSeqLens, output, selectedRegionIds, gbsaIdx, workspace, tiling, pipe);
         return;
     }
     using WeightedMask = typename std::conditional<MaskStrategy::CAUSAL,
@@ -126,11 +126,11 @@ __aicore__ inline void RunWithStrategies(GM_ADDR query, GM_ADDR weights, GM_ADDR
     if ASCEND_IS_AIC {
         IndexerRegionScoreWeighted::RunCubeWithStrategies<CacheStrategy, WeightedMask, SelectionStrategy>(
             query, weights, keySummary, actualKvLengths, pagedKeySummary, blockTable,
-            cuSeqLens, output, selectedRegionIds, workspace, tiling, pipe);
+            cuSeqLens, output, selectedRegionIds, gbsaIdx, workspace, tiling, pipe);
     } else {
         IndexerRegionScoreWeighted::RunVectorWithStrategies<CacheStrategy, WeightedMask, SelectionStrategy>(
             query, weights, keySummary, actualKvLengths, pagedKeySummary, blockTable,
-            cuSeqLens, output, selectedRegionIds, workspace, tiling, pipe);
+            cuSeqLens, output, selectedRegionIds, gbsaIdx, workspace, tiling, pipe);
     }
 }
 } // namespace IndexerRegionScorePaged

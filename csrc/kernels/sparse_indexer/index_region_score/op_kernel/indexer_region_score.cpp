@@ -36,17 +36,17 @@ __aicore__ inline bool UseStridedPagedKeyCopyFromTiling(GM_ADDR tiling, uint32_t
 template <typename CacheStrategy, typename MaskStrategy, typename SelectionStrategy>
 __aicore__ inline void RunGridWithStrategies(GM_ADDR query, GM_ADDR weights, GM_ADDR keySummary,
     GM_ADDR actualKvLengths, GM_ADDR pagedKeySummary, GM_ADDR blockTable, GM_ADDR cuSeqLens,
-    GM_ADDR output, GM_ADDR selectedRegionIds, GM_ADDR workspace, GM_ADDR tiling,
+    GM_ADDR output, GM_ADDR selectedRegionIds, GM_ADDR gbsaIdx, GM_ADDR workspace, GM_ADDR tiling,
     AscendC::TPipe *pipe)
 {
     if ASCEND_IS_AIC {
         RunScoreEntry<CacheStrategy, MaskStrategy, SelectionStrategy, true>(query, weights, keySummary,
             actualKvLengths, pagedKeySummary, blockTable, cuSeqLens, output,
-            selectedRegionIds, workspace, tiling, pipe);
+            selectedRegionIds, gbsaIdx, workspace, tiling, pipe);
     } else {
         RunScoreEntry<CacheStrategy, MaskStrategy, SelectionStrategy, false>(query, weights, keySummary,
             actualKvLengths, pagedKeySummary, blockTable, cuSeqLens, output,
-            selectedRegionIds, workspace, tiling, pipe);
+            selectedRegionIds, gbsaIdx, workspace, tiling, pipe);
     }
 }
 } // 命名空间 IndexerRegionScorePaged
@@ -57,22 +57,22 @@ namespace IndexerRegionScoreWeighted {
 template <typename CacheStrategy, typename MaskStrategy, typename SelectionStrategy>
 __aicore__ __attribute__((noinline)) void RunCubeWithStrategies(GM_ADDR query, GM_ADDR weights, GM_ADDR keySummary,
     GM_ADDR actualKvLengths, GM_ADDR pagedKeySummary, GM_ADDR blockTable, GM_ADDR cuSeqLens,
-    GM_ADDR output, GM_ADDR selectedRegionIds, GM_ADDR workspace, GM_ADDR tiling,
+    GM_ADDR output, GM_ADDR selectedRegionIds, GM_ADDR gbsaIdx, GM_ADDR workspace, GM_ADDR tiling,
     AscendC::TPipe *pipe)
 {
     RunScoreEntry<CacheStrategy, MaskStrategy, SelectionStrategy, true>(query, weights, keySummary,
         actualKvLengths, pagedKeySummary, blockTable, cuSeqLens, output,
-        selectedRegionIds, workspace, tiling, pipe);
+        selectedRegionIds, gbsaIdx, workspace, tiling, pipe);
 }
 template <typename CacheStrategy, typename MaskStrategy, typename SelectionStrategy>
 __aicore__ __attribute__((noinline)) void RunVectorWithStrategies(GM_ADDR query, GM_ADDR weights, GM_ADDR keySummary,
     GM_ADDR actualKvLengths, GM_ADDR pagedKeySummary, GM_ADDR blockTable, GM_ADDR cuSeqLens,
-    GM_ADDR output, GM_ADDR selectedRegionIds, GM_ADDR workspace, GM_ADDR tiling,
+    GM_ADDR output, GM_ADDR selectedRegionIds, GM_ADDR gbsaIdx, GM_ADDR workspace, GM_ADDR tiling,
     AscendC::TPipe *pipe)
 {
     RunScoreEntry<CacheStrategy, MaskStrategy, SelectionStrategy, false>(query, weights, keySummary,
         actualKvLengths, pagedKeySummary, blockTable, cuSeqLens, output,
-        selectedRegionIds, workspace, tiling, pipe);
+        selectedRegionIds, gbsaIdx, workspace, tiling, pipe);
 }
 } // 命名空间 IndexerRegionScoreWeighted
 
@@ -81,10 +81,8 @@ __aicore__ __attribute__((noinline)) void RunVectorWithStrategies(GM_ADDR query,
 extern "C" __global__ __aicore__ void fi_indexer_region_score(
     GM_ADDR query, GM_ADDR weights, GM_ADDR keySummary, GM_ADDR actualKvLengths,
     GM_ADDR blockTable, GM_ADDR cuSeqLens,
-    GM_ADDR output, GM_ADDR selectedRegionIds, GM_ADDR workspace, GM_ADDR tiling)
+    GM_ADDR output, GM_ADDR selectedRegionIds, GM_ADDR gbsaIdx, GM_ADDR gbsaCounts, GM_ADDR workspace, GM_ADDR tiling)
 {
-    // Both cache strategies consume the single required Key input.
-    GM_ADDR pagedKeySummary = keySummary;
     // GE sizes its raw tiling buffer from the registered maximum POD. The
     // continuous branch still explicitly decodes RegionScoreTilingData.
     static_assert(sizeof(PagedTilingData) >= sizeof(RegionScoreTilingData),
@@ -93,39 +91,57 @@ extern "C" __global__ __aicore__ void fi_indexer_region_score(
     AscendC::TPipe pipe;
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
 
+    if ASCEND_IS_AIC {
+        gbsaIdx = nullptr;
+    } else if (gbsaIdx != nullptr && gbsaCounts != nullptr) {
+        constexpr uint32_t continuous = offsetof(RegionScoreTilingData, selectionConfig) / sizeof(uint32_t);
+        constexpr uint32_t paged = offsetof(PagedTilingData, selectionConfig) / sizeof(uint32_t);
+        const auto *words = reinterpret_cast<__gm__ const uint32_t *>(tiling);
+        const uint32_t selection = TILING_KEY_IS(INDEXER_REGION_SCORE_TILING_KEY_CONTINUOUS_MASK3_TOPK)
+            ? words[continuous] : words[paged];
+        if ((selection & IndexerRegionScore::kSelectionGbsaOutput) != 0U) {
+            selectedRegionIds = gbsaCounts;
+        } else {
+            gbsaIdx = nullptr;
+        }
+    } else {
+        gbsaIdx = nullptr;
+    }
+
+    GM_ADDR pagedKeySummary = keySummary;
     // 使用数值宏让预编译器识别所有特化。
     if (TILING_KEY_IS(INDEXER_REGION_SCORE_TILING_KEY_CONTINUOUS_MASK0_TOPK)) {
         RunWithStrategies<ContinuousKeyCacheStage, NoMaskStrategy, FusedTopKStrategy>(
             query, weights, keySummary, actualKvLengths, pagedKeySummary, blockTable,
-            cuSeqLens, output, selectedRegionIds, workspace, tiling, &pipe);
+            cuSeqLens, output, selectedRegionIds, gbsaIdx, workspace, tiling, &pipe);
         return;
     }
     if (TILING_KEY_IS(INDEXER_REGION_SCORE_TILING_KEY_PAGED_MASK0_TOPK)) {
         RunWithStrategies<PagedCacheStrategy, NoMaskStrategy, FusedTopKStrategy>(
             query, weights, keySummary, actualKvLengths, pagedKeySummary, blockTable,
-            cuSeqLens, output, selectedRegionIds, workspace, tiling, &pipe);
+            cuSeqLens, output, selectedRegionIds, gbsaIdx, workspace, tiling, &pipe);
         return;
     }
     if (TILING_KEY_IS(INDEXER_REGION_SCORE_TILING_KEY_CONTINUOUS_MASK3_TOPK)) {
         RunWithStrategies<ContinuousKeyCacheStage, RightDownCausalMaskStrategy, FusedTopKStrategy>(
             query, weights, keySummary, actualKvLengths, pagedKeySummary, blockTable,
-            cuSeqLens, output, selectedRegionIds, workspace, tiling, &pipe);
+            cuSeqLens, output, selectedRegionIds, gbsaIdx, workspace, tiling, &pipe);
         return;
     }
     if (TILING_KEY_IS(INDEXER_REGION_SCORE_TILING_KEY_PAGED_MASK3_QUERY_RESIDENT)) {
         GET_TILING_DATA_WITH_STRUCT(PagedTilingData, residentTiling, tiling);
 #if defined(ORIG_DTYPE_QUERY) && defined(DT_FLOAT8_E4M3FN) && (ORIG_DTYPE_QUERY == DT_FLOAT8_E4M3FN)
         ResidentScoreTrial::Run<true>(residentTiling, query, weights, pagedKeySummary,
-            actualKvLengths, blockTable, cuSeqLens, output, selectedRegionIds, workspace, &pipe);
+            actualKvLengths, blockTable, cuSeqLens, output, selectedRegionIds, gbsaIdx, workspace, &pipe);
 #else
         if ((residentTiling.selectionConfig & IndexerRegionScore::Block::kSelectionKeepMask) ==
             IndexerRegionScore::FusedSelect::kNativeTopK) {
             ResidentScore::Run<true, true, Native512TopKStrategy>(residentTiling, query, weights,
                 pagedKeySummary, actualKvLengths, blockTable, cuSeqLens,
-                output, selectedRegionIds, workspace, &pipe);
+                output, selectedRegionIds, gbsaIdx, workspace, &pipe);
         } else {
             ResidentScore::Run<true, true>(residentTiling, query, weights, pagedKeySummary,
-                actualKvLengths, blockTable, cuSeqLens, output, selectedRegionIds, workspace, &pipe);
+                actualKvLengths, blockTable, cuSeqLens, output, selectedRegionIds, gbsaIdx, workspace, &pipe);
         }
 #endif
         return;
@@ -134,7 +150,7 @@ extern "C" __global__ __aicore__ void fi_indexer_region_score(
     if (TILING_KEY_IS(INDEXER_REGION_SCORE_TILING_KEY_PAGED_MASK3_MODEL_DECODE)) {
         GET_TILING_DATA_WITH_STRUCT(PagedTilingData, decodeTiling, tiling);
         ResidentScoreTrial::Run(decodeTiling, query, weights, pagedKeySummary,
-            actualKvLengths, blockTable, cuSeqLens, output, selectedRegionIds, workspace, &pipe);
+            actualKvLengths, blockTable, cuSeqLens, output, selectedRegionIds, gbsaIdx, workspace, &pipe);
         return;
     }
 #endif
@@ -146,14 +162,14 @@ extern "C" __global__ __aicore__ void fi_indexer_region_score(
             IndexerRegionScore::FusedSelect::kNativeTopK) {
             ResidentScore::Run<true, false, Native512TopKStrategy>(residentTiling, query, weights,
                 pagedKeySummary, actualKvLengths, blockTable, cuSeqLens,
-                output, selectedRegionIds, workspace, &pipe);
+                output, selectedRegionIds, gbsaIdx, workspace, &pipe);
         } else {
             ResidentScore::Run<true>(residentTiling, query, weights, pagedKeySummary,
-                actualKvLengths, blockTable, cuSeqLens, output, selectedRegionIds, workspace, &pipe);
+                actualKvLengths, blockTable, cuSeqLens, output, selectedRegionIds, gbsaIdx, workspace, &pipe);
         }
 #else
         ResidentScore::Run<true>(residentTiling, query, weights, pagedKeySummary,
-            actualKvLengths, blockTable, cuSeqLens, output, selectedRegionIds, workspace, &pipe);
+            actualKvLengths, blockTable, cuSeqLens, output, selectedRegionIds, gbsaIdx, workspace, &pipe);
 #endif
         return;
     }
@@ -169,26 +185,26 @@ extern "C" __global__ __aicore__ void fi_indexer_region_score(
             IndexerRegionScore::FusedSelect::kNativeTopK) {
                 RunWithStrategies<PagedCacheStrategy, RightDownCausalMaskStrategy, Native512TopKStrategy>(
                     query, weights, keySummary, actualKvLengths, pagedKeySummary, blockTable,
-                    cuSeqLens, output, selectedRegionIds, workspace, tiling, &pipe);
+                    cuSeqLens, output, selectedRegionIds, gbsaIdx, workspace, tiling, &pipe);
                 return;
             }
         }
 #endif
         RunWithStrategies<PagedCacheStrategy, RightDownCausalMaskStrategy, FusedTopKStrategy>(
             query, weights, keySummary, actualKvLengths, pagedKeySummary, blockTable,
-            cuSeqLens, output, selectedRegionIds, workspace, tiling, &pipe);
+            cuSeqLens, output, selectedRegionIds, gbsaIdx, workspace, tiling, &pipe);
         return;
     }
     if (TILING_KEY_IS(INDEXER_REGION_SCORE_TILING_KEY_PAGED_MASK0_QUERY_RESIDENT)) {
         GET_TILING_DATA_WITH_STRUCT(PagedTilingData, residentTiling, tiling);
         ResidentScore::Run<false, true>(residentTiling, query, weights, pagedKeySummary,
-            actualKvLengths, blockTable, cuSeqLens, output, selectedRegionIds, workspace, &pipe);
+            actualKvLengths, blockTable, cuSeqLens, output, selectedRegionIds, gbsaIdx, workspace, &pipe);
         return;
     }
     if (TILING_KEY_IS(INDEXER_REGION_SCORE_TILING_KEY_PAGED_MASK0_ADAPTIVE_RESIDENT)) {
         GET_TILING_DATA_WITH_STRUCT(PagedTilingData, residentTiling, tiling);
         ResidentScore::Run<false>(residentTiling, query, weights, pagedKeySummary,
-            actualKvLengths, blockTable, cuSeqLens, output, selectedRegionIds, workspace, &pipe);
+            actualKvLengths, blockTable, cuSeqLens, output, selectedRegionIds, gbsaIdx, workspace, &pipe);
         return;
     }
 }

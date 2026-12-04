@@ -1422,7 +1422,7 @@ template <typename CacheStrategy, typename MaskStrategy, typename SelectionStrat
           typename Compute>
 __aicore__ inline void RunBoundedScoreBatches(
     GM_ADDR query, GM_ADDR weights, GM_ADDR keySummary, GM_ADDR actualKvLengths,
-    GM_ADDR blockTable, GM_ADDR cuSeqLens, GM_ADDR selectedRegionIds, GM_ADDR workspace,
+    GM_ADDR blockTable, GM_ADDR cuSeqLens, GM_ADDR selectedRegionIds, GM_ADDR gbsaIdx, GM_ADDR workspace,
 #if IRS_SCORE_PIPELINE_WEIGHTED
     const PagedTilingData &tiling, uint64_t scratchOffset, AscendC::TPipe *pipe, GM_ADDR scorePlan)
 #else
@@ -1450,7 +1450,7 @@ __aicore__ inline void RunBoundedScoreBatches(
         compute.Release();
         keyAdapter.Release();
         SelectionStrategy::Run(scorePool, actualKvLengths, cuSeqLens, selectedRegionIds,
-                               workspace, batch, scratchOffset, pipe);
+                               gbsaIdx, workspace, batch, scratchOffset, pipe);
         // Selector stores wait for MTE3 completion, including private native paths.
         // All AIC/AIVs participate even when their current shard owns no rows.
         RegionScoreSyncPolicy::GlobalBarrier();
@@ -1475,7 +1475,7 @@ class RegionScoreRunner final {
 public:
     __aicore__ inline void Run(GM_ADDR query, GM_ADDR weights, GM_ADDR keySummary,
         GM_ADDR actualKvLengths, GM_ADDR blockTable, GM_ADDR cuSeqLens,
-        GM_ADDR output, GM_ADDR selectedRegionIds, GM_ADDR workspace,
+        GM_ADDR output, GM_ADDR selectedRegionIds, GM_ADDR gbsaIdx, GM_ADDR workspace,
         const PagedTilingData &tiling, uint64_t scratchOffset, AscendC::TPipe *pipe)
     {
 #if IRS_SCORE_PIPELINE_WEIGHTED
@@ -1487,9 +1487,9 @@ public:
                 KeyResidentCompute<typename CacheStrategy::Adapter, QUERY_RESIDENT, CacheStrategy::IS_PAGED>>(
                 query, weights, keySummary, actualKvLengths, blockTable, cuSeqLens,
 #if IRS_SCORE_PIPELINE_WEIGHTED
-                selectedRegionIds, workspace, tiling, scratchOffset, pipe, scorePlan);
+                selectedRegionIds, gbsaIdx, workspace, tiling, scratchOffset, pipe, scorePlan);
 #else
-                selectedRegionIds, workspace, tiling, scratchOffset, pipe);
+                selectedRegionIds, gbsaIdx, workspace, tiling, scratchOffset, pipe);
 #endif
             return;
         }
@@ -1505,7 +1505,7 @@ public:
         compute.Release();
         keyAdapter.Release();
         SelectionStrategy::Run(output, actualKvLengths, cuSeqLens, selectedRegionIds,
-                               workspace, tiling, scratchOffset, pipe);
+                               gbsaIdx, workspace, tiling, scratchOffset, pipe);
     }
 };
 } // 命名空间 IRS_SCORE_PIPELINE_NAMESPACE

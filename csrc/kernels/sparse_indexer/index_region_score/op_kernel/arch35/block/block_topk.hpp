@@ -22,6 +22,7 @@ struct TopKArguments {
     const Tiling &tiling;
     AscendC::TPipe *pipe;
     bool alignedSelection;
+    GM_ADDR gbsaIdx;
 
     template <auto Select>
     __aicore__ inline void SelectRows() const
@@ -33,7 +34,7 @@ struct TopKArguments {
             tiling.seqK, tiling.selectionConfig & kSelectionKeepMask,
             tiling.maskMode, tiling.regionSize,
             tiling.numRequests, tiling.usedCubeCores, pipe,
-            alignedSelection, tiling.batchBegin, tiling.batchCount);
+            alignedSelection, tiling.batchBegin, tiling.batchCount, gbsaIdx);
     }
 };
 
@@ -51,7 +52,7 @@ struct BlockTopK {
 
     template <class Tiling>
     __aicore__ __attribute__((noinline)) static void RunVectorSelection(
-        GM_ADDR output, GM_ADDR actualKvLengths, GM_ADDR cuSeqLens, GM_ADDR ids,
+        GM_ADDR output, GM_ADDR actualKvLengths, GM_ADDR cuSeqLens, GM_ADDR ids, GM_ADDR gbsaIdx,
         GM_ADDR workspace, const Tiling &tiling, uint64_t scratchOffset, AscendC::TPipe *pipe)
     {
         using Sync = SparseIndexer::Common::SubblockPairBlockBarrierSyncPolicy;
@@ -60,7 +61,7 @@ struct BlockTopK {
         GM_ADDR scratch = aligned ? workspace + scratchOffset : ids;
         pipe->Reset();
         SelectionPolicy::Select(TopKArguments<Tiling>{
-            output, actualKvLengths, cuSeqLens, scratch, tiling, pipe, aligned});
+            output, actualKvLengths, cuSeqLens, scratch, tiling, pipe, aligned, gbsaIdx});
         if (aligned) {
             Sync::GlobalBarrier();
             pipe->Reset();
@@ -72,7 +73,7 @@ struct BlockTopK {
 
     template <class Tiling>
     __aicore__ static inline void Run(GM_ADDR output, GM_ADDR actualKvLengths,
-        GM_ADDR cuSeqLens, GM_ADDR selectedRegionIds, GM_ADDR workspace,
+        GM_ADDR cuSeqLens, GM_ADDR selectedRegionIds, GM_ADDR gbsaIdx, GM_ADDR workspace,
         const Tiling &tiling, uint64_t scratchOffset, AscendC::TPipe *pipe)
     {
         SparseIndexer::Common::SubblockPairBlockBarrierSyncPolicy::GlobalBarrier();
@@ -81,7 +82,7 @@ struct BlockTopK {
         if ASCEND_IS_AIV {
             pipe->Reset();
             SelectionPolicy::Select(TopKArguments<Tiling>{
-                output, actualKvLengths, cuSeqLens, scratch, tiling, pipe, alignedSelection});
+                output, actualKvLengths, cuSeqLens, scratch, tiling, pipe, alignedSelection, gbsaIdx});
         }
         if (alignedSelection) {
             SparseIndexer::Common::SubblockPairBlockBarrierSyncPolicy::GlobalBarrier();

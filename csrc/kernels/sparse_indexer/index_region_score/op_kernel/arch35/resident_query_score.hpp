@@ -52,7 +52,7 @@ __aicore__ __attribute__((noinline)) inline void RunResidentVector(
 template <bool BalancedRows = false>
 __aicore__ inline void Run(
     const PagedTilingData &tiling, GM_ADDR q, GM_ADDR weights, GM_ADDR key, GM_ADDR kv,
-    GM_ADDR table, GM_ADDR cu, GM_ADDR output, GM_ADDR ids, GM_ADDR workspace, TPipe *pipe)
+    GM_ADDR table, GM_ADDR cu, GM_ADDR output, GM_ADDR ids, GM_ADDR gbsaIdx, GM_ADDR workspace, TPipe *pipe)
 {
     PagedTilingData t = tiling;
     uint32_t begin = 0U;
@@ -79,7 +79,7 @@ __aicore__ inline void Run(
         if ASCEND_IS_AIC {
             FusedTopKStrategy::RunCubeScoreBarrier(t);
         } else {
-            FusedTopKStrategy::RunVectorSelection(output, kv, cu, ids, workspace, t, t.reservedStride0, pipe);
+            FusedTopKStrategy::RunVectorSelection(output, kv, cu, ids, gbsaIdx, workspace, t, t.reservedStride0, pipe);
         }
         if (t.batchTokens == 0U) {
             return;

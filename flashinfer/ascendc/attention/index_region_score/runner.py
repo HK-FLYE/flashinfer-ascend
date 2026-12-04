@@ -8,19 +8,25 @@ from flashinfer.jit.tensor_adapter import package_tensor_runner
 
 def admission(recipe, signature):
     attributes = dict(signature.specializations)
-    if len(signature.shapes) != 8:
-        return ("index_region_score requires six inputs and two outputs",)
+    if len(signature.shapes) != 10:
+        return ("index_region_score requires six inputs and four native output slots",)
     shapes = list(signature.shapes)
+    dtypes = list(signature.dtypes)
+    if (shapes[-2] == (0,)) != (shapes[-1] == (0,)):
+        return ("gbsa_idx and gbsa_counts must be enabled together",)
+    for index in (-2, -1):
+        if shapes[index] == (0,):
+            dtypes[index] = "none"
     if attributes.get("attribute.return_score") == "False":
-        if shapes[-2] != (0,):
+        if shapes[-4] != (0,):
             return ("IDs-only score must have shape (0,)",)
-        shapes[-2] = (1,)
-    elif len(shapes[-2]) == 3 and shapes[-2][-1] == 0:
-        shapes[-2] = shapes[-2][:-1] + (1,)
+        shapes[-4] = (1,)
+    elif len(shapes[-4]) == 3 and shapes[-4][-1] == 0:
+        shapes[-4] = shapes[-4][:-1] + (1,)
     # The runner materializes ordinary eager views and exposes valid pitched
     # pages as a contiguous physical span before entering the native adapter.
-    attributes["tensor_contiguity"] = "".join("x" if dtype == "none" else "1" for dtype in signature.dtypes)
-    normalized = replace(signature, shapes=tuple(shapes),
+    attributes["tensor_contiguity"] = "".join("x" if dtype == "none" else "1" for dtype in dtypes)
+    normalized = replace(signature, shapes=tuple(shapes), dtypes=tuple(dtypes),
                          physical_layouts=("ND",) * len(shapes),
                          specializations=tuple(attributes.items()))
     return native_admission(recipe, normalized)
@@ -86,7 +92,7 @@ class IndexRegionScoreRunner:
     native: object
 
     def __call__(self, query, weights, key_summary, actual_kv_lengths, block_table,
-                 cu_seq_lens, score, selected_region_ids, **attributes):
+                 cu_seq_lens, score, selected_region_ids, gbsa_idx, gbsa_counts, **attributes):
         import torch
         import torch_npu
 
@@ -107,7 +113,7 @@ class IndexRegionScoreRunner:
             score_output = torch.empty(tuple(score.shape[:-1]) + (1,), dtype=torch.float32, device=query.device)
         elif not score.is_contiguous() or score.data_ptr() % 32 or torch_npu.get_npu_format(score) != 2:
             protected = (query, weights, key_summary, actual_kv_lengths, block_table,
-                         cu_seq_lens, selected_region_ids) + inputs
+                         cu_seq_lens, selected_region_ids, gbsa_idx, gbsa_counts) + inputs
             logical_regions = attributes["max_region_len"]
             if logical_regions == -1:
                 logical_regions = key_summary.shape[0]
@@ -118,7 +124,11 @@ class IndexRegionScoreRunner:
         if (not ids_output.is_contiguous() or ids_output.data_ptr() % 32 or
                 torch_npu.get_npu_format(ids_output) != 2):
             ids_output = torch.empty(tuple(ids_output.shape), dtype=ids_output.dtype, device=ids_output.device)
-        result = self.native(*inputs, score_output, ids_output, **native_attributes)
+        if (gbsa_idx.numel() == 0) != (gbsa_counts.numel() == 0):
+            raise ValueError("gbsa_idx and gbsa_counts must be enabled together")
+        gbsa_outputs = tuple(_dense(tensor, torch_npu) if tensor.numel() else None
+                             for tensor in (gbsa_idx, gbsa_counts))
+        result = self.native(*inputs, score_output, ids_output, *gbsa_outputs, **native_attributes)
         if aligned_score is None and score_output is not score and attributes["return_score"] and score.numel():
             regions = attributes["max_region_len"]
             if regions == -1:
@@ -126,6 +136,9 @@ class IndexRegionScoreRunner:
             score[..., :regions].copy_(score_output[..., :regions])
         if ids_output is not selected_region_ids:
             selected_region_ids.copy_(ids_output)
+        for actual, requested in zip(gbsa_outputs, (gbsa_idx, gbsa_counts)):
+            if actual is not None and actual is not requested:
+                requested.copy_(actual)
         return result
 
 

@@ -121,7 +121,7 @@ __aicore__ inline bool PreferKeyPriority(const PagedTilingData &t, GM_ADDR cuAdd
 template <bool Causal, bool ForceQuery, class SelectionStrategy, class KeyAdapter = Key>
 __aicore__ __attribute__((always_inline)) inline void RunResidentBatches(
     const PagedTilingData &tiling, GM_ADDR q, GM_ADDR weights, GM_ADDR key, GM_ADDR kv,
-    GM_ADDR table, GM_ADDR cu, GM_ADDR output, GM_ADDR ids, GM_ADDR workspace, TPipe *pipe)
+    GM_ADDR table, GM_ADDR cu, GM_ADDR output, GM_ADDR ids, GM_ADDR gbsaIdx, GM_ADDR workspace, TPipe *pipe)
 {
     Residency mode = Residency::Query;
     if constexpr (!ForceQuery) {
@@ -153,7 +153,7 @@ __aicore__ __attribute__((always_inline)) inline void RunResidentBatches(
                 RunResidentVector<Residency::Query, Causal>(t, weights, output, cu, kv, pipe);
             }
         }
-        SelectionStrategy::Run(output, kv, cu, ids, workspace, t, t.reservedStride0, pipe);
+        SelectionStrategy::Run(output, kv, cu, ids, gbsaIdx, workspace, t, t.reservedStride0, pipe);
         if (t.batchTokens == 0U) {
             return;
         }
@@ -175,27 +175,27 @@ __aicore__ __attribute__((always_inline)) inline void RunResidentBatches(
 template <bool Causal, bool ForceQuery, class SelectionStrategy>
 __aicore__ __attribute__((noinline)) void RunStridedCubeBatches(
     const PagedTilingData &tiling, GM_ADDR q, GM_ADDR weights, GM_ADDR key, GM_ADDR kv,
-    GM_ADDR table, GM_ADDR cu, GM_ADDR output, GM_ADDR ids, GM_ADDR workspace, TPipe *pipe)
+    GM_ADDR table, GM_ADDR cu, GM_ADDR output, GM_ADDR ids, GM_ADDR gbsaIdx, GM_ADDR workspace, TPipe *pipe)
 {
     RunResidentBatches<Causal, ForceQuery, SelectionStrategy, StridedPagedCacheStrategy::Adapter>(
-        tiling, q, weights, key, kv, table, cu, output, ids, workspace, pipe);
+        tiling, q, weights, key, kv, table, cu, output, ids, gbsaIdx, workspace, pipe);
 }
 
 template <bool Causal, bool ForceQuery = false, class SelectionStrategy = FusedTopKStrategy>
 __aicore__ inline void Run(
     const PagedTilingData &tiling, GM_ADDR q, GM_ADDR weights, GM_ADDR key, GM_ADDR kv,
-    GM_ADDR table, GM_ADDR cu, GM_ADDR output, GM_ADDR ids, GM_ADDR workspace, TPipe *pipe)
+    GM_ADDR table, GM_ADDR cu, GM_ADDR output, GM_ADDR ids, GM_ADDR gbsaIdx, GM_ADDR workspace, TPipe *pipe)
 {
     if ASCEND_IS_AIC {
         if (UseStridedPagedKeyCopy(tiling.cacheStridePage, tiling.cacheStrideRegion,
             tiling.summariesPerPage, QkInputDim(tiling), tiling.numPhysicalPages, tiling.seqK)) {
             RunStridedCubeBatches<Causal, ForceQuery, SelectionStrategy>(tiling, q, weights, key,
-                kv, table, cu, output, ids, workspace, pipe);
+                kv, table, cu, output, ids, gbsaIdx, workspace, pipe);
             return;
         }
     }
     RunResidentBatches<Causal, ForceQuery, SelectionStrategy>(tiling, q, weights, key,
-        kv, table, cu, output, ids, workspace, pipe);
+        kv, table, cu, output, ids, gbsaIdx, workspace, pipe);
 }
 } // namespace IndexerRegionScorePaged::ResidentScore
 

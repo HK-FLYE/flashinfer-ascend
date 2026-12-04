@@ -33,6 +33,11 @@ def infer(arguments, layouts):
         raise ValueError("head_scale must be finite and representable as float32")
     if type(attrs["return_score"]) is not bool:
         raise ValueError("return_score must be bool")
+    return_indices = arguments.get("return_indices", False)
+    if type(return_indices) is not bool:
+        raise ValueError("return_indices must be bool")
+    if return_indices and attrs["mask_mode"] != 3:
+        raise ValueError("return_indices requires causal mask_mode=3")
     if len(q.shape) != 4 or any(int(d) <= 0 for d in q.shape):
         raise ValueError("query requires positive [T,G,H,D] dimensions")
     tokens, groups, heads, dim = q.shape
@@ -84,24 +89,96 @@ def infer(arguments, layouts):
         raise ValueError("dimensions exceed selector address limits")
     score_shape = (groups, tokens, regions) if attrs["return_score"] else (0,)
     supplied = arguments.get("out")
-    if attrs["return_score"] and isinstance(supplied, (tuple, list)) and len(supplied) == 2:
+    if attrs["return_score"] and isinstance(supplied, (tuple, list)) and len(supplied) in (2, 3, 4):
         shape = tuple(supplied[0].shape)
         if len(shape) == 3 and shape[:2] == (groups, tokens) and regions <= shape[2] <= 2**32 - 1:
             score_shape = shape
+    if return_indices and isinstance(supplied, (tuple, list)) and not all(
+            tensor.is_contiguous() for tensor in supplied[-2:]):
+        raise ValueError("GBSA idx and counts outputs must be contiguous")
+    selected_shape = (1,) if return_indices else (groups, tokens, attrs["top_k"])
+    gbsa_shape = (groups, tokens, (attrs["top_k"] + 8) // 8 * 8) if return_indices else (0,)
+    counts_shape = (groups, tokens) if return_indices else (0,)
     return Invocation(
         tuple(arguments[name] for name in INPUT_NAMES),
         (OutputSpec(score_shape, "float32", q.device),
-         OutputSpec((groups, tokens, attrs["top_k"]), "int32", q.device)),
+         OutputSpec(selected_shape, "int32", q.device),
+         OutputSpec(gbsa_shape, "int32", q.device),
+         OutputSpec(counts_shape, "int32", q.device)),
         attrs,
         InferenceSpec(compute_dtype=dtype, accumulator_dtype="float32", causal=attrs["mask_mode"] == 3,
                       kv_cache_type="paged" if paged else "dense"),
     )
 
 
+LEGACY_SCHEMA = "(Tensor query, Tensor weights, Tensor key_summary, *, Tensor? actual_kv_lengths=None, Tensor? block_table=None, Tensor? cu_seq_lens=None, int mask_mode=0, float head_scale=1.0, int cache_mode=0, int max_region_len=-1, int region_size=8, int top_k=512, int sort_mode=0, bool return_score=True) -> (Tensor, Tensor)"
+
+
+def _public_outputs(outputs, return_indices):
+    return (outputs[0], outputs[2], outputs[3]) if return_indices else outputs[:2]
+
+
+def _torch_call(arguments, *, return_indices, supplied=None, metadata_only=False):
+    from flashinfer.operators.runtime import allocate_output, execute, fake
+
+    arguments = dict(arguments, return_indices=return_indices)
+    if supplied is not None:
+        invocation = infer(dict(arguments, out=supplied), None)
+        if return_indices and not metadata_only:
+            from types import SimpleNamespace
+            from flashinfer.jit.tensor_adapter import _reject_output_overlap
+
+            operands = invocation.inputs + supplied
+            roles = ((SimpleNamespace(role="input"),) * len(invocation.inputs) +
+                     (SimpleNamespace(role="output"),) * len(supplied))
+            _reject_output_overlap(roles, operands, strided=True)
+        indexes = (0, 2, 3) if return_indices else (0, 1)
+        outputs = [None] * len(invocation.outputs)
+        for index, tensor in zip(indexes, supplied):
+            outputs[index] = tensor
+        for index, specification in enumerate(invocation.outputs):
+            if outputs[index] is None:
+                outputs[index] = allocate_output(specification)
+        arguments["out"] = tuple(outputs)
+    result = (fake if metadata_only else execute)("index_region_score", arguments)
+    return None if supplied is not None else _public_outputs(result, return_indices)
+
+
+def torch_declarations():
+    from flashinfer.jit.torch_library import AscendCOp
+
+    declarations = []
+    for enabled in (False, True):
+        name = "index_region_score_gbsa" if enabled else "index_region_score"
+        output_names = ("score", "gbsa_idx", "gbsa_counts") if enabled else ("score", "selected_region_ids")
+        schema = LEGACY_SCHEMA.replace(" -> (Tensor, Tensor)", " -> (Tensor, Tensor, Tensor)") if enabled else LEGACY_SCHEMA
+        interface = OperatorDefinition(name=name, domain="attention", op=OP, schema=schema,
+                                       output_names=output_names, infer=infer)
+        for out in (False, True):
+            declaration, binding = interface.torch_schema(out=out)
+
+            def implementation(metadata_only, *, enabled=enabled, out=out, binding=binding,
+                               output_names=output_names):
+                def call(*args, **kwargs):
+                    bound = binding.bind(*args, **kwargs)
+                    bound.apply_defaults()
+                    arguments = dict(bound.arguments)
+                    supplied = tuple(arguments.pop(key) for key in output_names) if out else None
+                    return _torch_call(arguments, return_indices=enabled, supplied=supplied,
+                                       metadata_only=metadata_only)
+                return call
+
+            declarations.append(AscendCOp("flashinfer::" + name + ("_out" if out else ""),
+                declaration, implementation(False), implementation(True), output_names if out else ()))
+    return tuple(declarations)
+
+
 OPERATOR = OperatorDefinition(
     name="index_region_score", domain="attention", op=OP,
-    schema="(Tensor query, Tensor weights, Tensor key_summary, *, Tensor? actual_kv_lengths=None, Tensor? block_table=None, Tensor? cu_seq_lens=None, int mask_mode=0, float head_scale=1.0, int cache_mode=0, int max_region_len=-1, int region_size=8, int top_k=512, int sort_mode=0, bool return_score=True) -> (Tensor, Tensor)",
-    output_names=("score", "selected_region_ids"), infer=infer,
+    public_entry="flashinfer.attention.index_region_score:index_region_score",
+    torch_declarations=torch_declarations,
+    torch_variants=("gbsa",),
+    output_names=("score", "selected_region_ids", "gbsa_idx", "gbsa_counts"), infer=infer,
     tensor_shapes=(("T", "G", "H", "D"), ("T", "G", "H")),
     description=(
         "Sum weighted ReLU query-key products over heads, then select request-local regions. "
@@ -109,5 +186,7 @@ OPERATOR = OperatorDefinition(
         "IDs are padded with -1. Score values are defined only for visible regions "
         "within the logical region extent. Values outside that range are unspecified. "
         "return_score=False returns an empty score Tensor and bounded-workspace IDs."
+        " return_indices=True returns (score,idx,counts), with the current region appended "
+        "and idx capacity aligned to eight int32 elements."
     ),
 )
