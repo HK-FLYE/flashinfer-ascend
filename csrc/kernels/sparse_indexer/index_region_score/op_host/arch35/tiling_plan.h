@@ -25,7 +25,7 @@ struct BoundedWorkspacePlan {
 
 inline bool PlanBoundedWorkspace(uint64_t budget, uint64_t libraryBytes,
     uint64_t fixedAuxBytes, uint32_t groups, uint32_t tokens, uint32_t regions,
-    uint32_t topK, uint32_t qMicroTile, BoundedWorkspacePlan &plan)
+    uint32_t topK, uint32_t qMicroTile, BoundedWorkspacePlan &plan, bool selectionScratch = true)
 {
     plan = {};
     if (groups == 0U || tokens == 0U || regions > 16777216U || topK == 0U || topK > 4096U ||
@@ -40,7 +40,7 @@ inline bool PlanBoundedWorkspace(uint64_t budget, uint64_t libraryBytes,
     const uint64_t available = budget - kBoundedExecutorReserve - prefix;
     // R=0 still needs a positive physical stride; there are no valid Score reads.
     plan.regionStride = std::max(uint64_t(8U), (uint64_t(regions) + 7U) & ~uint64_t(7U));
-    const uint64_t scratchRowBytes = topK % 8U == 0U ? 0U :
+    const uint64_t scratchRowBytes = !selectionScratch || topK % 8U == 0U ? 0U :
         ((uint64_t(topK) + 7U) & ~uint64_t(7U)) * sizeof(int32_t);
     const uint64_t bytesPerToken = uint64_t(groups) *
         (plan.regionStride * sizeof(float) + scratchRowBytes);
@@ -68,12 +68,12 @@ inline bool PlanBoundedWorkspace(uint64_t budget, uint64_t libraryBytes,
 inline bool PlanBoundedScoreWorkspace(uint64_t budget, uint64_t libraryBytes,
     uint64_t fixedAuxBytes, uint32_t groups, uint32_t tokens, uint32_t regions,
     uint32_t topK, uint32_t qMicroTile, uint32_t requests, uint32_t pairs,
-    BoundedWorkspacePlan &plan)
+    BoundedWorkspacePlan &plan, bool selectionScratch = true)
 {
     uint64_t reserved = 0U;
     for (uint64_t attempt = 0U; attempt <= static_cast<uint64_t>(pairs); ++attempt) {
         if (reserved > budget || !PlanBoundedWorkspace(budget - reserved, libraryBytes,
-                fixedAuxBytes, groups, tokens, regions, topK, qMicroTile, plan)) {
+                fixedAuxBytes, groups, tokens, regions, topK, qMicroTile, plan, selectionScratch)) {
             plan = {};
             return false;
         }

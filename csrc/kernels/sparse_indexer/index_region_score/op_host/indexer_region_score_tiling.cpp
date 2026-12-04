@@ -127,46 +127,6 @@ ge::graphStatus ValidateContinuousLengths(gert::TilingContext *context, int64_t 
     return ge::GRAPH_SUCCESS;
 }
 
-ge::graphStatus ConfigureContinuousSelectionWorkspace(gert::TilingContext *context, int64_t topK, uint64_t selectedRows,
-    size_t libApiWorkspace, size_t *workspace,
-    IndexerRegionScore::RegionScoreTilingData &data, bool gbsa, bool &useAlignedSelection)
-{
-    uint32_t rowsPerStoreUnit = 1U;
-    while ((rowsPerStoreUnit * topK) % 8 != 0) {
-        ++rowsPerStoreUnit;
-    }
-    constexpr uint64_t kSelectionScratchCapBytes = 16ULL * 1024ULL * 1024ULL;
-    const uint64_t paddedK = (static_cast<uint64_t>(topK) + 7U) / 8U * 8U;
-    const uint64_t scratchBytesPerRow = paddedK * sizeof(int32_t);
-    useAlignedSelection = !gbsa && rowsPerStoreUnit > 1U &&
-        (selectedRows + rowsPerStoreUnit - 1U) / rowsPerStoreUnit <
-            static_cast<uint64_t>(data.usedCubeCores) * 2U &&
-        selectedRows <= kSelectionScratchCapBytes / scratchBytesPerRow;
-    if (useAlignedSelection) {
-        OP_CHECK_IF(selectedRows > (SIZE_MAX - 31U) / (paddedK * sizeof(int32_t)),
-                    OP_LOGE(context, "selection scratch size overflow"), return ge::GRAPH_FAILED);
-        const size_t alignedOffset = (workspace[0] + 31U) & ~static_cast<size_t>(31U);
-        OP_CHECK_IF(alignedOffset < workspace[0] ||
-                        selectedRows * paddedK * sizeof(int32_t) > SIZE_MAX - alignedOffset,
-                    OP_LOGE(context, "selection scratch offset overflow"), return ge::GRAPH_FAILED);
-        // The kernel workspace pointer already skips libApiWorkspace.
-        data.lengthStrideG = alignedOffset - libApiWorkspace;
-        workspace[0] = alignedOffset + selectedRows * paddedK * sizeof(int32_t);
-    }
-    return ge::GRAPH_SUCCESS;
-}
-
-ge::graphStatus ValidateContinuousSelectionConfig(gert::TilingContext *context, int64_t topK, int64_t sortMode,
-    int64_t maxRegionLen, int64_t groups, int64_t seqQ)
-{
-    OP_CHECK_IF(topK <= 0 || topK > 4096 || sortMode != 0 ||
-                    (maxRegionLen > 16777216 ||
-                     static_cast<uint64_t>(groups) * static_cast<uint64_t>(seqQ) > UINT32_MAX),
-                OP_LOGE(context, "invalid TopK/Sort configuration or row/region extent"),
-                return ge::GRAPH_FAILED);
-    return ge::GRAPH_SUCCESS;
-}
-
 ge::graphStatus ValidateContinuousScoreOutput(gert::TilingContext *context, const gert::Shape &out, int64_t groups,
     int64_t seqQ, int64_t maxRegionLen)
 {
@@ -271,7 +231,7 @@ ge::graphStatus FiIndexerRegionScoreTiling(gert::TilingContext *context)
     OP_CHECK_NULL_WITH_CONTEXT(context, topK);
     OP_CHECK_NULL_WITH_CONTEXT(context, sortMode);
     const int64_t maxRegionLen = *maxRegionLenAttr == -1 ? seqK : *maxRegionLenAttr;
-    if (ValidateContinuousSelectionConfig(context, *topK, *sortMode, maxRegionLen, groups, seqQ) != ge::GRAPH_SUCCESS) {
+    if (IndexerRegionScoreHost::ValidateSelectionConfig(context, *topK, *sortMode, maxRegionLen, groups, seqQ) != ge::GRAPH_SUCCESS) {
         return ge::GRAPH_FAILED;
     }
     if (ValidateContinuousShapes(context, q, k, w, maxRegionLen, *regionSize) != ge::GRAPH_SUCCESS) {
@@ -364,7 +324,9 @@ ge::graphStatus FiIndexerRegionScoreTiling(gert::TilingContext *context)
     // AIV to avoid overlapping 32-byte GM stores.  Let independent AIVs
     // select into aligned private rows, then compact after a global barrier.
     bool useAlignedSelection = false;
-    if (!topkOnly && ConfigureContinuousSelectionWorkspace(context, *topK, static_cast<uint64_t>(groups) * seqQ, libApiWorkspace, workspace, data, gbsa, useAlignedSelection) != ge::GRAPH_SUCCESS) {
+    if (!topkOnly && IndexerRegionScoreHost::ConfigureSelectionWorkspace(context, *topK,
+            static_cast<uint64_t>(groups) * seqQ, data.usedCubeCores, libApiWorkspace,
+            workspace[0], data.lengthStrideG, gbsa, useAlignedSelection) != ge::GRAPH_SUCCESS) {
         return ge::GRAPH_FAILED;
     }
     context->SetBlockDim(
@@ -377,9 +339,6 @@ ge::graphStatus FiIndexerRegionScoreTiling(gert::TilingContext *context)
     data.outStrideG = static_cast<uint64_t>(seqQ) * outputRegions;
     data.outStrideT = outputRegions;
     data.regionSize = static_cast<uint32_t>(*regionSize);
-    data.selectionConfig = static_cast<uint32_t>(*topK) |
-        IndexerRegionScore::kSelectionRegionIdOrder |
-        (static_cast<uint32_t>(useAlignedSelection) << 17U);
     data.numRequests = lengths == nullptr ? 1U : static_cast<uint32_t>((lengths->GetOriginShape()).GetDim(0));
     data.lengthStrideT = 0;
     data.userWorkspaceOffset = static_cast<uint64_t>(libApiWorkspace);
@@ -388,8 +347,8 @@ ge::graphStatus FiIndexerRegionScoreTiling(gert::TilingContext *context)
         OP_CHECK_IF(!IndexerRegionScoreHost::PlanBoundedScoreWorkspace(
                         IndexerRegionScoreHost::kTopKOnlyWorkspaceBudgetBytes, libApiWorkspace, causalMailboxBytes,
                         data.groups, data.seqQ, static_cast<uint32_t>(maxRegionLen),
-                        static_cast<uint32_t>(gbsa ? IndexerRegionScoreHost::GbsaIndexWidth(*topK) : *topK),
-                        sharedQMicro, data.numRequests, data.usedCubeCores, bounded),
+                        static_cast<uint32_t>(*topK),
+                        sharedQMicro, data.numRequests, data.usedCubeCores, bounded, !gbsa),
                     OP_LOGE(context, "internal workspace budget cannot fit the minimum TopK-only batch"),
                     return ge::GRAPH_FAILED);
         data.batchTokens = bounded.batchTokens;
@@ -397,14 +356,11 @@ ge::graphStatus FiIndexerRegionScoreTiling(gert::TilingContext *context)
         data.lengthStrideG = bounded.scratchOffset;
         data.outStrideT = bounded.regionStride;
         data.outStrideG = uint64_t(data.batchTokens) * bounded.regionStride;
-        data.selectionConfig = static_cast<uint32_t>(*topK) |
-            IndexerRegionScore::kSelectionRegionIdOrder |
-            (static_cast<uint32_t>(!gbsa && *topK % 8 != 0) << 17U);
+        useAlignedSelection = !gbsa && *topK % 8 != 0;
         workspace[0] = static_cast<size_t>(bounded.totalBytes);
     }
-    if (gbsa) {
-        data.selectionConfig |= IndexerRegionScore::kSelectionGbsaOutput;
-    }
+    data.selectionConfig = IndexerRegionScoreHost::SelectionConfig(
+        static_cast<uint32_t>(*topK), useAlignedSelection, gbsa);
 
     OP_LOGI(context->GetNodeName(),
             "native-fp8 tiling: G=%u T=%u R=%lu mask=%u key=%llu aic=%u aiv=%u "

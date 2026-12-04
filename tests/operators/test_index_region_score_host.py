@@ -22,17 +22,17 @@ using namespace IndexerRegionScoreHost;
 
 void Check(uint64_t budget, uint64_t library, uint64_t aux, uint32_t groups,
     uint32_t tokens, uint32_t regions, uint32_t topK, uint32_t micro,
-    uint32_t requests, uint32_t pairs)
+    uint32_t requests, uint32_t pairs, bool selectionScratch = true)
 {
     BoundedWorkspacePlan plan;
     assert(PlanBoundedScoreWorkspace(budget, library, aux, groups, tokens,
-        regions, topK, micro, requests, pairs, plan));
+        regions, topK, micro, requests, pairs, plan, selectionScratch));
     const uint64_t metadata = IndexerRegionScore::ScorePlanWorkspaceBytes(
         requests, pairs, tokens, plan.batchTokens);
     assert(plan.batchTokens > 0U && plan.batchTokens <= tokens);
     assert(plan.totalBytes <= budget - kBoundedExecutorReserve);
     assert(plan.scratchOffset == ((library + aux + 31U) & ~uint64_t(31U)) - library);
-    const uint64_t scratchRow = topK % 8U == 0U ? 0U :
+    const uint64_t scratchRow = !selectionScratch || topK % 8U == 0U ? 0U :
         ((uint64_t(topK) + 7U) & ~uint64_t(7U)) * sizeof(int32_t);
     assert(plan.scorePoolOffset == plan.scratchOffset +
         uint64_t(groups) * plan.batchTokens * scratchRow);
@@ -60,6 +60,10 @@ int main()
     Check(budget, library, 0U, 1U, 80U, 131072U, 512U, 4U, 20U, 28U);
     Check(budget, library, 0U, 1U, 802U, 100U, 512U, 32U, 1U, 26U);
     Check(budget, library, 0U, 1U, 16384U, 8191U, 513U, 32U, 1U, 28U);
+    // Fused indices are already aligned, so their physical width must not
+    // replace the logical K or reserve the legacy compaction scratch.
+    Check(budget, library, 0U, 1U, 80U, 131072U, 4096U, 4U, 20U, 28U, false);
+    Check(budget, library, 4096U, 4U, 1048576U, 16383U, 513U, 8U, 1024U, 36U, false);
     Check(library + 100U * 512U + kBoundedExecutorReserve, library, 0U,
         1U, 100U, 128U, 512U, 4U, 20U, 28U);
     // A one-token pool exactly at its minimum and a one-byte-short rejection.
@@ -72,6 +76,8 @@ int main()
     assert(failed.totalBytes == 0U && failed.batchTokens == 0U);
     assert(!PlanBoundedScoreWorkspace(budget, library, 0U, 1U, 80U, 128U, 512U,
         4U, std::numeric_limits<uint32_t>::max(), 28U, failed));
+    assert(!PlanBoundedScoreWorkspace(budget, library, 0U, 1U, 80U, 128U, 4104U,
+        4U, 20U, 28U, failed, false));
 }
 """)
     binary = tmp_path / "workspace"

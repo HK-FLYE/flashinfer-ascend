@@ -2,6 +2,7 @@
 
 #include "host_checks.h"
 #include "exe_graph/runtime/tiling_context.h"
+#include "../include/arch35/tiling_data_def.h"
 
 namespace IndexerRegionScoreHost {
 inline int64_t GbsaIndexWidth(int64_t topK)
@@ -12,6 +13,48 @@ inline int64_t GbsaIndexWidth(int64_t topK)
 inline bool HasSelectionOutput(const gert::Shape *shape)
 {
     return shape != nullptr && (shape->GetDimNum() != 1 || shape->GetDim(0) != 0);
+}
+
+inline ge::graphStatus ValidateSelectionConfig(gert::TilingContext *context, int64_t topK,
+    int64_t sortMode, int64_t regions, int64_t groups, int64_t tokens)
+{
+    OP_CHECK_IF(topK <= 0 || topK > 4096 || sortMode != 0 || regions > 16777216 ||
+                    static_cast<uint64_t>(groups) * static_cast<uint64_t>(tokens) > UINT32_MAX,
+                OP_LOGE(context, "invalid TopK/Sort configuration or row/region extent"),
+                return ge::GRAPH_FAILED);
+    return ge::GRAPH_SUCCESS;
+}
+
+inline uint32_t SelectionConfig(uint32_t topK, bool aligned, bool gbsa)
+{
+    return topK | IndexerRegionScore::kSelectionRegionIdOrder |
+        (static_cast<uint32_t>(aligned) << 17U) |
+        (gbsa ? IndexerRegionScore::kSelectionGbsaOutput : 0U);
+}
+
+inline ge::graphStatus ConfigureSelectionWorkspace(gert::TilingContext *context, int64_t topK,
+    uint64_t rows, uint32_t cubeCores, size_t libraryBytes, size_t &workspaceBytes,
+    uint64_t &scratchOffset, bool gbsa, bool &aligned)
+{
+    uint32_t rowsPerUnit = 1U;
+    while ((rowsPerUnit * topK) % 8 != 0) {
+        ++rowsPerUnit;
+    }
+    constexpr uint64_t scratchCapBytes = 16ULL * 1024ULL * 1024ULL;
+    const uint64_t rowBytes = (static_cast<uint64_t>(topK) + 7U) / 8U * 8U * sizeof(int32_t);
+    aligned = !gbsa && rowsPerUnit > 1U && (rows + rowsPerUnit - 1U) / rowsPerUnit <
+        static_cast<uint64_t>(cubeCores) * 2U && rows <= scratchCapBytes / rowBytes;
+    if (aligned) {
+        OP_CHECK_IF(rows > (SIZE_MAX - 31U) / rowBytes,
+                    OP_LOGE(context, "selection scratch size overflow"), return ge::GRAPH_FAILED);
+        const size_t offset = (workspaceBytes + 31U) & ~static_cast<size_t>(31U);
+        OP_CHECK_IF(offset < workspaceBytes || rows * rowBytes > SIZE_MAX - offset,
+                    OP_LOGE(context, "selection scratch offset overflow"), return ge::GRAPH_FAILED);
+        // Kernel workspace addresses start after the platform library prefix.
+        scratchOffset = offset - libraryBytes;
+        workspaceBytes = offset + rows * rowBytes;
+    }
+    return ge::GRAPH_SUCCESS;
 }
 
 inline ge::graphStatus ValidateSelectionOutputs(gert::TilingContext *context, int64_t maskMode,

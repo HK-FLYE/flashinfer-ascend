@@ -112,38 +112,29 @@ static ge::graphStatus InferShapeIndexerRegionScore(gert::InferShapeContext *con
     OP_CHECK_IF(*topK <= 0 || *topK > 4096 || *sortMode != 0,
                 OP_LOGE(context, "top_k must be in [1,4096] and sort_mode must be 0 (ascending region ID)"),
                 return ge::GRAPH_FAILED);
+    int64_t maxRegions = 0;
     if (isPaged) {
-        int64_t maxRegions = 0;
         if (ResolvePagedOutputExtent(context, attrs, query, maxRegions) != ge::GRAPH_SUCCESS) {
             return ge::GRAPH_FAILED;
         }
-        const int64_t outputRegions = output->GetDimNum() == 3 &&
-                output->GetDim(0) == query->GetDim(1) && output->GetDim(1) == query->GetDim(0) &&
-                output->GetDim(2) >= maxRegions
-            ? output->GetDim(2) : std::max<int64_t>(maxRegions, 1);
-        output->SetDimNum(3);
-        output->SetDim(0, query->GetDim(1));
-        output->SetDim(1, query->GetDim(0));
-        output->SetDim(2, outputRegions);
-        if (topkOnly) { output->SetDimNum(1); output->SetDim(0, 1); }
-        return InferSelectionOutputs(context, *query, *topK);
+    } else {
+        const gert::Shape *keySummary = context->GetInputShape(2);
+        OP_CHECK_NULL_WITH_CONTEXT(context, keySummary);
+        OP_CHECK_IF(query->GetDimNum() != 4 || keySummary->GetDimNum() != 3,
+                    OP_LOGE(context, "contiguous layout expects query [T,G,H,D] and key_summary [R,1,D]"),
+                    return ge::GRAPH_FAILED);
+        const int64_t *maxRegionLen = attrs->GetAttrPointer<int64_t>(3);
+        OP_CHECK_NULL_WITH_CONTEXT(context, maxRegionLen);
+        const int64_t keyRegions = keySummary->GetDim(0);
+        maxRegions = *maxRegionLen == -1 ? keyRegions : *maxRegionLen;
+        OP_CHECK_IF(*maxRegionLen < -1 || maxRegions > keyRegions,
+                    OP_LOGE(context, "max_region_len must be -1 or in [0, key_summary.shape[0]]"),
+                    return ge::GRAPH_FAILED);
     }
-    const gert::Shape *keySummary = context->GetInputShape(2);
-    OP_CHECK_NULL_WITH_CONTEXT(context, keySummary);
-    OP_CHECK_IF(query->GetDimNum() != 4 || keySummary->GetDimNum() != 3,
-                OP_LOGE(context, "contiguous layout expects query [T,G,H,D] and key_summary [R,1,D]"),
-                return ge::GRAPH_FAILED);
-    const int64_t *maxRegionLen = attrs->GetAttrPointer<int64_t>(3);
-    OP_CHECK_NULL_WITH_CONTEXT(context, maxRegionLen);
-    const int64_t keyRegions = keySummary->GetDim(0);
-    const int64_t effectiveMaxRegionLen = *maxRegionLen == -1 ? keyRegions : *maxRegionLen;
-    OP_CHECK_IF(*maxRegionLen < -1 || effectiveMaxRegionLen > keyRegions,
-                OP_LOGE(context, "max_region_len must be -1 or in [0, key_summary.shape[0]]"),
-                return ge::GRAPH_FAILED);
     const int64_t outputRegions = output->GetDimNum() == 3 &&
             output->GetDim(0) == query->GetDim(1) && output->GetDim(1) == query->GetDim(0) &&
-            output->GetDim(2) >= effectiveMaxRegionLen
-        ? output->GetDim(2) : std::max<int64_t>(effectiveMaxRegionLen, 1);
+            output->GetDim(2) >= maxRegions
+        ? output->GetDim(2) : std::max<int64_t>(maxRegions, 1);
     output->SetDimNum(3);
     output->SetDim(0, query->GetDim(1));
     output->SetDim(1, query->GetDim(0));
