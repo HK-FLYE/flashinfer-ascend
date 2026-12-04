@@ -27,16 +27,11 @@ def index_region_score(query, weights, key_summary, *, actual_kv_lengths=None,
                    region_size=region_size, top_k=top_k, sort_mode=sort_mode,
                    return_score=return_score, backend=getattr(backend, "value", backend),
                    kernel_id=kernel_id)
-    name = "index_region_score_gbsa" if return_indices else "index_region_score"
-    if out is None:
-        return getattr(torch.ops.flashinfer, name)(query, weights, key_summary, **options)
-    count = 3 if return_indices else 2
-    if not isinstance(out, (tuple, list)) or len(out) != count:
-        raise ValueError("out must provide the returned " + ("triple" if return_indices else "pair"))
-    outputs = ("score", "gbsa_idx", "gbsa_counts") if return_indices else ("score", "selected_region_ids")
-    getattr(torch.ops.flashinfer, name + "_out")(
-        query, weights, key_summary, **dict(zip(outputs, out)), **options)
-    return tuple(out)
+    if out is not None and (not isinstance(out, (tuple, list)) or not out):
+        raise ValueError("out must provide the returned pair or triple")
+    outputs = torch.ops.flashinfer.index_region_score(
+        query, weights, key_summary, return_indices=return_indices, out=[] if out is None else out, **options)
+    return tuple(outputs if out is None else out)
 
 
 __all__ = ["index_region_score"]

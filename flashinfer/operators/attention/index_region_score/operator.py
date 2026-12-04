@@ -1,6 +1,7 @@
 """Weighted head scores and request-local region selection."""
 
 import math
+from functools import partial
 
 from flashinfer.operators import Invocation, OperatorDefinition, OutputSpec
 from flashinfer.runtime import InferenceSpec
@@ -111,73 +112,52 @@ def infer(arguments, layouts):
     )
 
 
-LEGACY_SCHEMA = "(Tensor query, Tensor weights, Tensor key_summary, *, Tensor? actual_kv_lengths=None, Tensor? block_table=None, Tensor? cu_seq_lens=None, int mask_mode=0, float head_scale=1.0, int cache_mode=0, int max_region_len=-1, int region_size=8, int top_k=512, int sort_mode=0, bool return_score=True) -> (Tensor, Tensor)"
+_TORCH_SCHEMA = (
+    "(Tensor query, Tensor weights, Tensor key_summary, Tensor(a!)[] out, Tensor? actual_kv_lengths=None, "
+    "Tensor? block_table=None, Tensor? cu_seq_lens=None, int mask_mode=0, float head_scale=1.0, "
+    "int cache_mode=0, int max_region_len=-1, int region_size=8, int top_k=512, int sort_mode=0, "
+    "bool return_score=True, bool return_indices=False, *, "
+    "str? backend=None, str? kernel_id=None) -> Tensor[]"
+)
 
 
-def _public_outputs(outputs, return_indices):
-    return (outputs[0], outputs[2], outputs[3]) if return_indices else outputs[:2]
-
-
-def _torch_call(arguments, *, return_indices, supplied=None, metadata_only=False):
+def _torch_call(query, weights, key_summary, out, actual_kv_lengths=None, block_table=None, cu_seq_lens=None,
+                mask_mode=0, head_scale=1.0, cache_mode=0, max_region_len=-1, region_size=8,
+                top_k=512, sort_mode=0, return_score=True, return_indices=False,
+                *, backend=None, kernel_id=None, metadata_only=False):
+    arguments = locals().copy()
+    arguments.pop("metadata_only")
     from flashinfer.operators.runtime import allocate_output, execute, fake
 
-    arguments = dict(arguments, return_indices=return_indices)
-    if supplied is not None:
-        invocation = infer(dict(arguments, out=supplied), None)
-        if return_indices and not metadata_only:
-            from types import SimpleNamespace
-            from flashinfer.jit.tensor_adapter import _reject_output_overlap
-
-            operands = invocation.inputs + supplied
-            roles = ((SimpleNamespace(role="input"),) * len(invocation.inputs) +
-                     (SimpleNamespace(role="output"),) * len(supplied))
-            _reject_output_overlap(roles, operands, strided=True)
-        indexes = (0, 2, 3) if return_indices else (0, 1)
-        outputs = [None] * len(invocation.outputs)
-        for index, tensor in zip(indexes, supplied):
-            outputs[index] = tensor
-        for index, specification in enumerate(invocation.outputs):
-            if outputs[index] is None:
-                outputs[index] = allocate_output(specification)
-        arguments["out"] = tuple(outputs)
-    result = (fake if metadata_only else execute)("index_region_score", arguments)
-    return None if supplied is not None else _public_outputs(result, return_indices)
+    if out:
+        if len(out) != (3 if return_indices else 2):
+            raise ValueError("out must provide the returned pair or triple")
+        # The native ABI has four slots. Fake out only validates metadata.
+        spec = OutputSpec((1,) if return_indices else (0,), "int32", query.device)
+        hidden = spec if metadata_only else allocate_output(spec)
+        arguments["out"] = (out[0], hidden, *out[1:]) if return_indices else (*out, hidden, hidden)
+        if metadata_only:
+            fake("index_region_score", arguments)
+        else:
+            execute("index_region_score", arguments, strided_out=return_indices)
+        # The Python facade returns its supplied buffers. Custom op results cannot alias inputs.
+        return []
+    arguments["out"] = None
+    score, ids, idx, counts = (fake if metadata_only else execute)("index_region_score", arguments)
+    return [score, idx, counts] if return_indices else [score, ids]
 
 
 def torch_declarations():
     from flashinfer.jit.torch_library import AscendCOp
 
-    declarations = []
-    for enabled in (False, True):
-        name = "index_region_score_gbsa" if enabled else "index_region_score"
-        output_names = ("score", "gbsa_idx", "gbsa_counts") if enabled else ("score", "selected_region_ids")
-        schema = LEGACY_SCHEMA.replace(" -> (Tensor, Tensor)", " -> (Tensor, Tensor, Tensor)") if enabled else LEGACY_SCHEMA
-        interface = OperatorDefinition(name=name, domain="attention", op=OP, schema=schema,
-                                       output_names=output_names, infer=infer)
-        for out in (False, True):
-            declaration, binding = interface.torch_schema(out=out)
-
-            def implementation(metadata_only, *, enabled=enabled, out=out, binding=binding,
-                               output_names=output_names):
-                def call(*args, **kwargs):
-                    bound = binding.bind(*args, **kwargs)
-                    bound.apply_defaults()
-                    arguments = dict(bound.arguments)
-                    supplied = tuple(arguments.pop(key) for key in output_names) if out else None
-                    return _torch_call(arguments, return_indices=enabled, supplied=supplied,
-                                       metadata_only=metadata_only)
-                return call
-
-            declarations.append(AscendCOp("flashinfer::" + name + ("_out" if out else ""),
-                declaration, implementation(False), implementation(True), output_names if out else ()))
-    return tuple(declarations)
+    return (AscendCOp("flashinfer::index_region_score", _TORCH_SCHEMA, _torch_call,
+                      partial(_torch_call, metadata_only=True), ("out",)),)
 
 
 OPERATOR = OperatorDefinition(
     name="index_region_score", domain="attention", op=OP,
     public_entry="flashinfer.attention.index_region_score:index_region_score",
     torch_declarations=torch_declarations,
-    torch_variants=("gbsa",),
     output_names=("score", "selected_region_ids", "gbsa_idx", "gbsa_counts"), infer=infer,
     tensor_shapes=(("T", "G", "H", "D"), ("T", "G", "H")),
     description=(

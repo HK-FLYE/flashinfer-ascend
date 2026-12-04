@@ -91,7 +91,6 @@ class OperatorDefinition:
     description: str = ""
     tensor_shapes: tuple = ()
     torch_declarations: object = None
-    torch_variants: tuple = ()
 
     def __post_init__(self):
         if (
@@ -109,11 +108,6 @@ class OperatorDefinition:
             self.schema or not self.public_entry or not callable(self.torch_declarations)
         ):
             raise SchemaError("custom Torch declarations require a public entry and cannot also generate a schema")
-        if (len(set(self.torch_variants)) != len(self.torch_variants)
-                or any(not isinstance(name, str) or not re.fullmatch(r"[a-z][a-z0-9_]*", name)
-                       for name in self.torch_variants)
-                or self.torch_variants and self.torch_declarations is None):
-            raise SchemaError("Torch variants require unique names and custom declarations")
         if self.schema:
             declarations, returns = schema_arguments(self.schema)
             names = [name for _, name, _, _ in declarations]

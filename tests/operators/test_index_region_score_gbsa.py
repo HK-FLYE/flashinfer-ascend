@@ -47,33 +47,52 @@ def test_gbsa_rejects_strided_index_output():
             torch.empty(0), storage[..., ::2], torch.empty((1, 32), dtype=torch.int32))), None)
 
 
-def test_public_wrapper_routes_gbsa_output_option(monkeypatch):
+def test_public_wrapper_routes_output_option(monkeypatch):
     from flashinfer.aclnn import _ops
     from flashinfer.attention.index_region_score import index_region_score
 
     monkeypatch.setattr(_ops, "ensure_registered", lambda: None)
-    monkeypatch.setattr(torch.ops.flashinfer, "index_region_score_gbsa", lambda *args, **kwargs: args, raising=False)
+    def dispatch(*args, return_indices, out, **kwargs):
+        return [] if out else list(args if return_indices else args[:2])
+
+    monkeypatch.setattr(torch.ops.flashinfer, "index_region_score", dispatch, raising=False)
     tensors = (object(), object(), object())
+    assert index_region_score(*tensors) == tensors[:2]
     assert index_region_score(*tensors, return_indices=True) == tensors
+    assert index_region_score(*tensors, return_indices=True, out=tensors) == tensors
     with pytest.raises(ValueError, match="return_indices must be bool"):
         index_region_score(*tensors, return_indices=1)
+    with pytest.raises(ValueError, match="pair or triple"):
+        index_region_score(*tensors, out=[])
 
 
-def test_torch_schema_preserves_legacy_arity_and_adds_fused_entry():
-    declarations = {item.name: item for item in torch_declarations()}
-    assert set(declarations) == {
-        "flashinfer::index_region_score", "flashinfer::index_region_score_out",
-        "flashinfer::index_region_score_gbsa", "flashinfer::index_region_score_gbsa_out",
-    }
-    legacy = torch._C.parse_schema("flashinfer::index_region_score" + declarations["flashinfer::index_region_score"].schema)
-    fused = torch._C.parse_schema("flashinfer::index_region_score_gbsa" + declarations["flashinfer::index_region_score_gbsa"].schema)
-    assert len(legacy.returns) == 2
-    assert len(fused.returns) == 3
-    call = arguments(return_score=False)
-    outputs = declarations["flashinfer::index_region_score_gbsa"].meta_impl(**call)
-    assert [tuple(t.shape) for t in outputs] == [(0,), (1, 32, 520), (1, 32)]
-    outputs = declarations["flashinfer::index_region_score"].meta_impl(**call)
-    assert [tuple(t.shape) for t in outputs] == [(0,), (1, 32, 512)]
+def test_one_torch_schema_dispatches_both_output_contracts(monkeypatch):
+    from flashinfer.operators import runtime
+
+    (declaration,) = torch_declarations()
+    assert declaration.name == "flashinfer::index_region_score"
+    op = torch.library.custom_op("flashinfer_irs_test::index_region_score", declaration.device_impl,
+                                 mutates_args=declaration.mutates_args, schema=declaration.schema)
+    op.register_fake(declaration.meta_impl)
+    monkeypatch.setattr(runtime, "allocate_output", lambda _: pytest.fail("fake out allocated a device buffer"))
+    call = {name: value.to("meta") if isinstance(value, torch.Tensor) else value
+            for name, value in arguments(return_score=False).items()}
+    for enabled, shapes in ((False, [(0,), (1, 32, 512)]), (True, [(0,), (1, 32, 520), (1, 32)])):
+        outputs = op(**call, return_indices=enabled, out=[])
+        assert [tuple(t.shape) for t in outputs] == shapes
+        assert op(**call, return_indices=enabled, out=outputs) == []
+        with pytest.raises(ValueError, match="pair or triple"):
+            op(**call, return_indices=enabled, out=outputs[:-1])
+
+
+def test_fused_out_rejects_alias_overlapping_strided_score():
+    (declaration,) = torch_declarations()
+    storage = torch.empty(1, 32, 2048)
+    score = storage[..., ::2]
+    ids = storage.flatten().view(torch.int32)[32768:49408].view(1, 32, 520)
+    counts = torch.empty((1, 32), dtype=torch.int32)
+    with pytest.raises(ValueError, match="overlap"):
+        declaration.device_impl(**arguments(), return_indices=True, out=(score, ids, counts))
 
 
 def test_native_recipe_allows_paired_null_gbsa_outputs():

@@ -24,7 +24,7 @@ def allocate_output(specification):
     return output
 
 
-def metadata(name, arguments, *, check_layouts=False):
+def metadata(name, arguments, *, check_layouts=False, strided_out=False):
     operator = definition(name)
     if operator.infer is None:
         raise SchemaError("operator uses its existing domain frontend: " + operator.op)
@@ -61,16 +61,16 @@ def metadata(name, arguments, *, check_layouts=False):
         from flashinfer.jit.tensor_adapter import _reject_output_overlap
         parameters = tuple(SimpleNamespace(role="input" if i < len(invocation.inputs) else "output")
                            for i in range(len(tensors)))
-        _reject_output_overlap(parameters, tensors)
+        _reject_output_overlap(parameters, tensors, strided=strided_out)
     device = next(t.device for t in tensors if t is not None)
     if any(t is not None and t.device != device for t in tensors):
         raise ValueError("operator Tensors must share one device")
     return tensors, invocation
 
 
-def signature(name, arguments, *, deferred=False):
+def signature(name, arguments, *, deferred=False, strided_out=False):
     operator = definition(name)
-    tensors, invocation = metadata(name, arguments, check_layouts=True)
+    tensors, invocation = metadata(name, arguments, check_layouts=True, strided_out=strided_out)
 
     def build():
         return _invocation_signature(operator, tensors, invocation)
@@ -95,10 +95,10 @@ def _invocation_signature(operator, tensors, invocation):
         physical_layouts=result.physical_layouts[:-output_count] + ("ND",) * output_count)
 
 
-def execute(name, arguments):
+def execute(name, arguments, *, strided_out=False):
     import torch
     operator = definition(name)
-    request, tensors, invocation = signature(name, arguments, deferred=True)
+    request, tensors, invocation = signature(name, arguments, deferred=True, strided_out=strided_out)
     # A prebuilt request already carries the semantic facts. For lazy construction,
     # include inferred outputs and semantic flags alongside the raw schema arguments.
     facts = ()
