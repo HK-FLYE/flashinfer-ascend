@@ -443,6 +443,18 @@ ge::graphStatus IndexerRegionScorePagedTiling(gert::TilingContext *context)
                     OP_LOGE(context, "score plan workspace size overflow"), return ge::GRAPH_FAILED);
         workspace[0] += static_cast<size_t>(planBytes);
     }
+    if (tilingKey == INDEXER_REGION_SCORE_TILING_KEY_PAGED_MASK3_MODEL_DECODE &&
+        groups == 1 && *topK == 512 && usedCubeCores % 2U == 0U &&
+        requestCount > usedCubeCores / 2U && requestCount <= usedCubeCores && usedCubeCores <= 60U &&
+        (data.batchTokens == 0U || data.batchTokens >= data.totalTokens) && workspace[0] <= SIZE_MAX - 255U) {
+        const uint64_t aligned = (static_cast<uint64_t>(workspace[0]) + 127U) & ~uint64_t(127U);
+        if (!topkOnly || aligned + 128U <= IndexerRegionScoreHost::kTopKOnlyWorkspaceBudgetBytes -
+                IndexerRegionScoreHost::kBoundedExecutorReserve) {
+            data.reservedStride0 = aligned - platform.GetLibApiWorkSpaceSize();
+            data.selectionConfig |= IndexerRegionScore::kSelectionRequestPlan;
+            workspace[0] = static_cast<size_t>(aligned + 128U);
+        }
+    }
     auto *raw = context->GetRawTilingData();
     OP_CHECK_NULL_WITH_CONTEXT(context, raw);
     OP_CHECK_IF(raw->GetCapacity() < sizeof(data), OP_LOGE(context, "paged tiling buffer too small"),

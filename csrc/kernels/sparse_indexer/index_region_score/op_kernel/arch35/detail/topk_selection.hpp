@@ -444,7 +444,7 @@ __simd_vf__ void AppendStreamCandidates(__ubuf__ uint32_t *destKeys, __ubuf__ ui
     }
 }
 
-enum class StreamRankMode { Seed, Refresh, Final };
+enum class StreamRankMode { Seed, Refresh, RefreshAfterPrefix, Final };
 
 template <StreamRankMode Mode>
 __simd_vf__ void RankStreamCandidates(__ubuf__ uint32_t *keys, __ubuf__ uint32_t *mapping,
@@ -459,7 +459,7 @@ __simd_vf__ void RankStreamCandidates(__ubuf__ uint32_t *keys, __ubuf__ uint32_t
     auto b3 = histogram + Offsets::kBucket3Offset;
     auto rank = histogram + Offsets::kRankOffset;
     const uint16_t loops = aligned / kRadixBlockElements;
-    if constexpr (Mode != StreamRankMode::Seed) {
+    if constexpr (Mode != StreamRankMode::Seed && Mode != StreamRankMode::RefreshAfterPrefix) {
         SparseTopK::Detail::FindHighPrefixRank(keys, histogram, b0, b1, b2, rank,
             loops, aligned - keep + 1U);
     }
@@ -558,6 +558,35 @@ public:
             return;
         }
         ProcessRows(partition);
+    }
+
+    __aicore__ inline void ProcessRequests(GM_ADDR plan)
+    {
+        if (plan == nullptr) {
+            Process();
+            return;
+        }
+        GlobalTensor<uint32_t> gm;
+        gm.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t *>(plan));
+        DataCacheCleanAndInvalid<uint32_t, CacheLine::SINGLE_CACHE_LINE, DcciDst::CACHELINE_OUT>(gm[0]);
+        const uint32_t encoded = gm.GetValue(0U);
+        preferFinalPrefix_ = (encoded & (1U << 31U)) != 0U;
+        const uint32_t count = encoded & 0xffU;
+        if (count == 0U) {
+            Process();
+            return;
+        }
+        const uint32_t worker = GetBlockIdx();
+        const uint32_t group = worker / 4U;
+        if (group < count) {
+            const uint32_t requests = gm.GetValue(group / 2U + 1U) >> ((group % 2U) * 16U);
+            ProcessRow((requests & 0xffU) * 4U + worker % 4U);
+            const uint32_t second = (requests >> 8U) & 0xffU;
+            if (second != 0xffU) {
+                ProcessRow(second * 4U + worker % 4U);
+            }
+        }
+        FinishGbsaWrites();
     }
 
 private:
@@ -991,11 +1020,46 @@ private:
                 const uint32_t aligned = AlignUp(size, kRadixBlockElements);
                 if (aligned != size)
                     Duplicate(base[size * sizeof(uint32_t)].ReinterpretCast<uint32_t>(), 0U, aligned - size);
-                RankStreamCandidates<StreamRankMode::Refresh>(keys, ids, output, hist, size, aligned, topK_);
-                SetFlag<HardEvent::V_S>(EVENT_ID0);
-                WaitFlag<HardEvent::V_S>(EVENT_ID0);
-                key = h.GetValue(Offsets::kRankOffset);
-                size = AlignUp(topK_, SparseTopK::kKeyLanes);
+                bool prefixReady = false;
+                bool compacted = false;
+                // The final ping1 DMA has finished, so ping0 is free for positions.
+                if (preferFinalPrefix_ && Scan == WS::kScan && stage == 1U && next == history &&
+                    size + AlignUp(count, SparseTopK::kKeyLanes) > WS::kCapacity) {
+                    SparseTopK::Detail::SelectHighPrefixVF<Offsets, false>(
+                        keys, nullptr, hist, aligned, topK_);
+                    SetFlag<HardEvent::V_S>(EVENT_ID0);
+                    WaitFlag<HardEvent::V_S>(EVENT_ID0);
+                    prefixReady = true;
+                    const uint32_t compactCount = topK_ + h.GetValue(Offsets::kRankOffset) - 1U;
+                    const uint32_t padded = AlignUp(compactCount, SparseTopK::kKeyLanes);
+                    if (compactCount <= Scan &&
+                        padded + AlignUp(count, SparseTopK::kKeyLanes) <= WS::kCapacity) {
+                        const uint32_t pivot =
+                            (h.GetValue(Offsets::kBucket0Offset) << SparseTopK::kHighByteShift) |
+                            (h.GetValue(Offsets::kBucket1Offset) << SparseTopK::kSecondByteShift);
+                        CompactWideHighPrefix(raw, keys, hist, aligned);
+                        PipeBarrier<PIPE_V>();
+                        GatherStreamCandidates<false, true>(
+                            keys, ids, keys, ids, raw, compactCount, 0U);
+                        PipeBarrier<PIPE_V>();
+                        key = key > pivot ? key : pivot;
+                        size = padded;
+                        compacted = true;
+                    }
+                }
+                if (!compacted) {
+                    if (prefixReady) {
+                        RankStreamCandidates<StreamRankMode::RefreshAfterPrefix>(
+                            keys, ids, output, hist, size, aligned, topK_);
+                    } else {
+                        RankStreamCandidates<StreamRankMode::Refresh>(
+                            keys, ids, output, hist, size, aligned, topK_);
+                    }
+                    SetFlag<HardEvent::V_S>(EVENT_ID0);
+                    WaitFlag<HardEvent::V_S>(EVENT_ID0);
+                    key = h.GetValue(Offsets::kRankOffset);
+                    size = AlignUp(topK_, SparseTopK::kKeyLanes);
+                }
             }
             auto chunk = reinterpret_cast<__ubuf__ uint32_t *>(tiles[stage*Scan].GetPhyAddr());
             if (uniform) {
@@ -1337,6 +1401,7 @@ private:
     uint32_t totalTokens_ = 0U;
     uint32_t batchBegin_ = 0U;
     bool batchScratch_ = false;
+    bool preferFinalPrefix_ = false;
     bool gbsaOutput_ = false;
     bool overlapGbsaStores_ = false;
     bool gbsaStorePending_ = false;
@@ -1546,7 +1611,7 @@ __aicore__ inline void Run(const Arguments &arguments)
     }
     Selector selector;
     arguments.InitSelector(selector);
-    selector.Process();
+    selector.ProcessRequests(arguments.requestPlan);
 }
 
 // 二次全核同步后压紧私有对齐行，共享搬运单元按原分组处理。

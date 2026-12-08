@@ -23,6 +23,7 @@ struct TopKArguments {
     AscendC::TPipe *pipe;
     bool alignedSelection;
     GM_ADDR gbsaIdx;
+    GM_ADDR requestPlan = nullptr;
 
     __aicore__ inline void InitSelector(IndexerRegionScore::FusedSelect::Selector &selector) const
     {
@@ -52,15 +53,15 @@ struct BlockTopK {
     template <class Tiling>
     __aicore__ __attribute__((noinline)) static void RunVectorSelection(
         GM_ADDR output, GM_ADDR actualKvLengths, GM_ADDR cuSeqLens, GM_ADDR ids, GM_ADDR gbsaIdx,
-        GM_ADDR workspace, const Tiling &tiling, uint64_t scratchOffset, AscendC::TPipe *pipe)
+        GM_ADDR workspace, const Tiling &tiling, uint64_t scratchOffset, AscendC::TPipe *pipe, GM_ADDR requestPlan = nullptr)
     {
-        Run(output, actualKvLengths, cuSeqLens, ids, gbsaIdx, workspace, tiling, scratchOffset, pipe);
+        Run(output, actualKvLengths, cuSeqLens, ids, gbsaIdx, workspace, tiling, scratchOffset, pipe, requestPlan);
     }
 
     template <class Tiling>
     __aicore__ static inline void Run(GM_ADDR output, GM_ADDR actualKvLengths,
         GM_ADDR cuSeqLens, GM_ADDR selectedRegionIds, GM_ADDR gbsaIdx, GM_ADDR workspace,
-        const Tiling &tiling, uint64_t scratchOffset, AscendC::TPipe *pipe)
+        const Tiling &tiling, uint64_t scratchOffset, AscendC::TPipe *pipe, GM_ADDR requestPlan = nullptr)
     {
         SparseIndexer::Common::SubblockPairBlockBarrierSyncPolicy::GlobalBarrier();
         const bool alignedSelection = (tiling.selectionConfig & IndexerRegionScore::Block::kSelectionAlignedOutput) != 0U;
@@ -68,7 +69,7 @@ struct BlockTopK {
         if ASCEND_IS_AIV {
             pipe->Reset();
             SelectionPolicy::Select(TopKArguments<Tiling>{
-                output, actualKvLengths, cuSeqLens, scratch, tiling, pipe, alignedSelection, gbsaIdx});
+                output, actualKvLengths, cuSeqLens, scratch, tiling, pipe, alignedSelection, gbsaIdx, requestPlan});
         }
         if (alignedSelection) {
             SparseIndexer::Common::SubblockPairBlockBarrierSyncPolicy::GlobalBarrier();
