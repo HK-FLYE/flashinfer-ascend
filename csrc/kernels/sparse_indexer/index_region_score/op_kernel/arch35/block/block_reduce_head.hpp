@@ -1,7 +1,6 @@
 #ifndef INDEXER_REGION_SCORE_BLOCK_REDUCE_HEAD_HPP
 #define INDEXER_REGION_SCORE_BLOCK_REDUCE_HEAD_HPP
 
-#include "stage_registry.hpp"
 
 namespace IndexerRegionScorePaged {
 
@@ -123,13 +122,5 @@ struct RegionScoreBlockReduceHead {
 };
 
 } // namespace IndexerRegionScorePaged
-
-
-namespace IndexerRegionScore::Block {
-template <class KeyAdapter, bool QueryResident>
-struct StageImplementation<Stage::ReduceHead, ComputeStagePolicy<KeyAdapter, QueryResident>> {
-    using Type = IndexerRegionScorePaged::RegionScoreBlockReduceHead;
-};
-} // namespace IndexerRegionScore::Block
 
 #endif

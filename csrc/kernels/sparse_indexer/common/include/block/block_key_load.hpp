@@ -18,7 +18,7 @@
 
 namespace SparseIndexer::Common::Block {
 
-/// Address data resolved by BlockSchedule for one request-local K tile.
+/// Address data for one request-local K tile.
 struct KeyCoord {
     uint32_t globalNStart{0};
     uint32_t requestNStart{0};

@@ -54,6 +54,7 @@ IRS_SCORE_PLAN_INLINE uint64_t ScorePlanWorkspaceBytes(uint32_t requests, uint32
 inline constexpr uint32_t kSelectionRegionIdOrder = 1U << 16U;
 inline constexpr uint32_t kSelectionGbsaOutput = 1U << 18U;
 inline constexpr uint32_t kSelectionRequestPlan = 1U << 19U;
+inline constexpr uint32_t kSelectionTokenMajor = 1U << 23U;
 
 // 位 [1:0] 为缓存模式：0 连续、1 分页，2/3 保留。
 // 位 [5:2] 为 maskMode 原值，预留 0..9，目前支持 0/3。

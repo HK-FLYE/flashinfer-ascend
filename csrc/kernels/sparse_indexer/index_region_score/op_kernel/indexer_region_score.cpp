@@ -1,6 +1,7 @@
 // 版权所有 (c) 2026 华为技术有限公司，遵循 CANN 开源软件许可协议 2.0。
 // 按 TilingKey 分支解析对应的缓存 ABI。
 #include "kernel_operator.h"
+#include "arch35/score_arguments.hpp"
 #include "arch35/indexer_region_score_pipeline.h"
 #include "arch35/block/block_topk.hpp"
 #include "arch35/weighted_pipeline.hpp"
@@ -31,22 +32,24 @@ __aicore__ inline bool UseStridedPagedKeyCopyFromTiling(GM_ADDR tiling, uint32_t
     return UseStridedPagedKeyCopy(pageStride, regionStride, pageRows, dimension, physicalPages, regions);
 }
 
+__aicore__ __attribute__((always_inline)) inline void ReadPagedScoreTiling(PagedTilingData &data, GM_ADDR tiling)
+{
+    auto local = reinterpret_cast<uint32_t *>(&data);
+    const auto global = reinterpret_cast<__gm__ uint32_t *>(tiling);
+    for (uint32_t i = 0U; i < sizeof(PagedTilingData) / sizeof(uint32_t); ++i) {
+        local[i] = global[i];
+    }
+}
+
 #include "arch35/score_paged_entry.inc"
 
 template <typename CacheStrategy, typename MaskStrategy, typename SelectionStrategy>
-__aicore__ inline void RunGridWithStrategies(GM_ADDR query, GM_ADDR weights, GM_ADDR keySummary,
-    GM_ADDR actualKvLengths, GM_ADDR pagedKeySummary, GM_ADDR blockTable, GM_ADDR cuSeqLens,
-    GM_ADDR output, GM_ADDR selectedRegionIds, GM_ADDR gbsaIdx, GM_ADDR workspace, GM_ADDR tiling,
-    AscendC::TPipe *pipe)
+__aicore__ __attribute__((always_inline)) inline void RunGridWithStrategies(const ScoreArguments &args)
 {
     if ASCEND_IS_AIC {
-        RunScoreEntry<CacheStrategy, MaskStrategy, SelectionStrategy, true>(query, weights, keySummary,
-            actualKvLengths, pagedKeySummary, blockTable, cuSeqLens, output,
-            selectedRegionIds, gbsaIdx, workspace, tiling, pipe);
+        RunScoreEntry<CacheStrategy, MaskStrategy, SelectionStrategy, true>(args);
     } else {
-        RunScoreEntry<CacheStrategy, MaskStrategy, SelectionStrategy, false>(query, weights, keySummary,
-            actualKvLengths, pagedKeySummary, blockTable, cuSeqLens, output,
-            selectedRegionIds, gbsaIdx, workspace, tiling, pipe);
+        RunScoreEntry<CacheStrategy, MaskStrategy, SelectionStrategy, false>(args);
     }
 }
 } // 命名空间 IndexerRegionScorePaged
@@ -54,29 +57,82 @@ __aicore__ inline void RunGridWithStrategies(GM_ADDR query, GM_ADDR weights, GM_
 namespace IndexerRegionScoreWeighted {
 #include "arch35/score_paged_entry.inc"
 
-template <typename CacheStrategy, typename MaskStrategy, typename SelectionStrategy>
-__aicore__ __attribute__((noinline)) void RunCubeWithStrategies(GM_ADDR query, GM_ADDR weights, GM_ADDR keySummary,
+template <typename CacheStrategy, typename MaskStrategy, typename SelectionStrategy, bool Cube>
+__aicore__ __attribute__((noinline)) void RunCoreWithStrategies(GM_ADDR query, GM_ADDR weights, GM_ADDR keySummary,
     GM_ADDR actualKvLengths, GM_ADDR pagedKeySummary, GM_ADDR blockTable, GM_ADDR cuSeqLens,
     GM_ADDR output, GM_ADDR selectedRegionIds, GM_ADDR gbsaIdx, GM_ADDR workspace, GM_ADDR tiling,
     AscendC::TPipe *pipe)
 {
-    RunScoreEntry<CacheStrategy, MaskStrategy, SelectionStrategy, true>(query, weights, keySummary,
-        actualKvLengths, pagedKeySummary, blockTable, cuSeqLens, output,
-        selectedRegionIds, gbsaIdx, workspace, tiling, pipe);
-}
-template <typename CacheStrategy, typename MaskStrategy, typename SelectionStrategy>
-__aicore__ __attribute__((noinline)) void RunVectorWithStrategies(GM_ADDR query, GM_ADDR weights, GM_ADDR keySummary,
-    GM_ADDR actualKvLengths, GM_ADDR pagedKeySummary, GM_ADDR blockTable, GM_ADDR cuSeqLens,
-    GM_ADDR output, GM_ADDR selectedRegionIds, GM_ADDR gbsaIdx, GM_ADDR workspace, GM_ADDR tiling,
-    AscendC::TPipe *pipe)
-{
-    RunScoreEntry<CacheStrategy, MaskStrategy, SelectionStrategy, false>(query, weights, keySummary,
-        actualKvLengths, pagedKeySummary, blockTable, cuSeqLens, output,
-        selectedRegionIds, gbsaIdx, workspace, tiling, pipe);
+    const auto key = CacheStrategy::IS_PAGED ? pagedKeySummary : keySummary;
+    const ScoreArguments args{query, weights, key, actualKvLengths, blockTable, cuSeqLens,
+        output, selectedRegionIds, gbsaIdx, workspace, tiling, pipe};
+    IndexerRegionScoreWeighted::RunScoreEntry<CacheStrategy, MaskStrategy, SelectionStrategy, Cube>(args);
 }
 } // 命名空间 IndexerRegionScoreWeighted
 
 #include "arch35/dispatch.hpp"
+#include "arch35/block/score_schedule_registry.hpp"
+
+namespace IndexerRegionScorePaged {
+
+__aicore__ inline bool UseNativeSelection(uint32_t selection)
+{
+    return (selection & IndexerRegionScore::Block::kSelectionKeepMask) ==
+        IndexerRegionScore::FusedSelect::kNativeTopK;
+}
+
+template <uint64_t Key>
+__aicore__ __attribute__((always_inline)) inline void RunScoreSchedule(const ScoreArguments &args)
+{
+    using Schedule = ScoreScheduleFor<Key>;
+    if constexpr (Schedule::kind == ScoreScheduleKind::GridOrWeighted) {
+        using Cache = std::conditional_t<Schedule::paged, PagedCacheStrategy, ContinuousCacheStrategy>;
+        using Mask = std::conditional_t<Schedule::causal, RightDownCausalMaskStrategy, NoMaskStrategy>;
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510) && \
+    defined(ORIG_DTYPE_QUERY) && defined(DT_FLOAT16) && defined(DT_BF16) && \
+    ((ORIG_DTYPE_QUERY == DT_FLOAT16) || (ORIG_DTYPE_QUERY == DT_BF16))
+        if constexpr (Schedule::paged && Schedule::causal && sizeof(QkInputType) == 2U) {
+            const auto *data = reinterpret_cast<__gm__ const uint32_t *>(args.tiling);
+            const uint32_t proxyDim = data[offsetof(PagedTilingData, proxyDim) / sizeof(uint32_t)];
+            const uint32_t selection = data[offsetof(PagedTilingData, selectionConfig) / sizeof(uint32_t)];
+            if (proxyDim == 256U && UseNativeSelection(selection)) {
+                RunWithStrategies<Cache, Mask, Native512TopKStrategy>(args);
+                return;
+            }
+        }
+#endif
+        RunWithStrategies<Cache, Mask, FusedTopKStrategy>(args);
+    } else {
+        GET_TILING_DATA_WITH_STRUCT(PagedTilingData, data, args.tiling);
+        constexpr bool forceQuery = Schedule::kind == ScoreScheduleKind::QueryResident;
+#if defined(ORIG_DTYPE_QUERY) && defined(DT_FLOAT8_E4M3FN) && (ORIG_DTYPE_QUERY == DT_FLOAT8_E4M3FN)
+        if constexpr (Schedule::kind == ScoreScheduleKind::ModelDecode || (forceQuery && Schedule::causal)) {
+            ResidentScoreTrial::Run<forceQuery>(data, args.query, args.weights, args.keySummary, args.actualKvLengths,
+                args.blockTable, args.cuSeqLens, args.output, args.selectedRegionIds, args.gbsaIdx, args.workspace, args.pipe);
+        } else
+#endif
+        {
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510) && \
+    defined(ORIG_DTYPE_QUERY) && defined(DT_FLOAT16) && defined(DT_BF16) && \
+    ((ORIG_DTYPE_QUERY == DT_FLOAT16) || (ORIG_DTYPE_QUERY == DT_BF16))
+            constexpr bool nativeSelection = Schedule::causal &&
+                (forceQuery || Schedule::kind == ScoreScheduleKind::AdaptiveResident);
+            if constexpr (nativeSelection) {
+                if (UseNativeSelection(data.selectionConfig)) {
+                    ResidentScore::Run<Schedule::causal, forceQuery, Native512TopKStrategy>(
+                        data, args.query, args.weights, args.keySummary, args.actualKvLengths, args.blockTable, args.cuSeqLens,
+                        args.output, args.selectedRegionIds, args.gbsaIdx, args.workspace, args.pipe);
+                    return;
+                }
+            }
+#endif
+            ResidentScore::Run<Schedule::causal, forceQuery>(
+                data, args.query, args.weights, args.keySummary, args.actualKvLengths, args.blockTable, args.cuSeqLens,
+                args.output, args.selectedRegionIds, args.gbsaIdx, args.workspace, args.pipe);
+        }
+    }
+}
+} // namespace IndexerRegionScorePaged
 
 extern "C" __global__ __aicore__ void fi_indexer_region_score(
     GM_ADDR query, GM_ADDR weights, GM_ADDR keySummary, GM_ADDR actualKvLengths,
@@ -108,103 +164,47 @@ extern "C" __global__ __aicore__ void fi_indexer_region_score(
         gbsaIdx = nullptr;
     }
 
-    GM_ADDR pagedKeySummary = keySummary;
-    // 使用数值宏让预编译器识别所有特化。
+    // Keep numeric TILING_KEY_IS branches visible to the CANN precompiler.
+    const ScoreArguments args{query, weights, keySummary, actualKvLengths, blockTable, cuSeqLens,
+        output, selectedRegionIds, gbsaIdx, workspace, tiling, &pipe};
+#define IRS_RUN_SCORE_SCHEDULE(Key) RunScoreSchedule<Key>(args)
     if (TILING_KEY_IS(INDEXER_REGION_SCORE_TILING_KEY_CONTINUOUS_MASK0_TOPK)) {
-        RunWithStrategies<ContinuousKeyCacheStage, NoMaskStrategy, FusedTopKStrategy>(
-            query, weights, keySummary, actualKvLengths, pagedKeySummary, blockTable,
-            cuSeqLens, output, selectedRegionIds, gbsaIdx, workspace, tiling, &pipe);
+        IRS_RUN_SCORE_SCHEDULE(INDEXER_REGION_SCORE_TILING_KEY_CONTINUOUS_MASK0_TOPK);
         return;
     }
     if (TILING_KEY_IS(INDEXER_REGION_SCORE_TILING_KEY_PAGED_MASK0_TOPK)) {
-        RunWithStrategies<PagedCacheStrategy, NoMaskStrategy, FusedTopKStrategy>(
-            query, weights, keySummary, actualKvLengths, pagedKeySummary, blockTable,
-            cuSeqLens, output, selectedRegionIds, gbsaIdx, workspace, tiling, &pipe);
+        IRS_RUN_SCORE_SCHEDULE(INDEXER_REGION_SCORE_TILING_KEY_PAGED_MASK0_TOPK);
         return;
     }
     if (TILING_KEY_IS(INDEXER_REGION_SCORE_TILING_KEY_CONTINUOUS_MASK3_TOPK)) {
-        RunWithStrategies<ContinuousKeyCacheStage, RightDownCausalMaskStrategy, FusedTopKStrategy>(
-            query, weights, keySummary, actualKvLengths, pagedKeySummary, blockTable,
-            cuSeqLens, output, selectedRegionIds, gbsaIdx, workspace, tiling, &pipe);
+        IRS_RUN_SCORE_SCHEDULE(INDEXER_REGION_SCORE_TILING_KEY_CONTINUOUS_MASK3_TOPK);
         return;
     }
     if (TILING_KEY_IS(INDEXER_REGION_SCORE_TILING_KEY_PAGED_MASK3_QUERY_RESIDENT)) {
-        GET_TILING_DATA_WITH_STRUCT(PagedTilingData, residentTiling, tiling);
-#if defined(ORIG_DTYPE_QUERY) && defined(DT_FLOAT8_E4M3FN) && (ORIG_DTYPE_QUERY == DT_FLOAT8_E4M3FN)
-        ResidentScoreTrial::Run<true>(residentTiling, query, weights, pagedKeySummary,
-            actualKvLengths, blockTable, cuSeqLens, output, selectedRegionIds, gbsaIdx, workspace, &pipe);
-#else
-        if ((residentTiling.selectionConfig & IndexerRegionScore::Block::kSelectionKeepMask) ==
-            IndexerRegionScore::FusedSelect::kNativeTopK) {
-            ResidentScore::Run<true, true, Native512TopKStrategy>(residentTiling, query, weights,
-                pagedKeySummary, actualKvLengths, blockTable, cuSeqLens,
-                output, selectedRegionIds, gbsaIdx, workspace, &pipe);
-        } else {
-            ResidentScore::Run<true, true>(residentTiling, query, weights, pagedKeySummary,
-                actualKvLengths, blockTable, cuSeqLens, output, selectedRegionIds, gbsaIdx, workspace, &pipe);
-        }
-#endif
+        IRS_RUN_SCORE_SCHEDULE(INDEXER_REGION_SCORE_TILING_KEY_PAGED_MASK3_QUERY_RESIDENT);
         return;
     }
 #if defined(ORIG_DTYPE_QUERY) && defined(DT_FLOAT8_E4M3FN) && (ORIG_DTYPE_QUERY == DT_FLOAT8_E4M3FN)
     if (TILING_KEY_IS(INDEXER_REGION_SCORE_TILING_KEY_PAGED_MASK3_MODEL_DECODE)) {
-        GET_TILING_DATA_WITH_STRUCT(PagedTilingData, decodeTiling, tiling);
-        ResidentScoreTrial::Run(decodeTiling, query, weights, pagedKeySummary,
-            actualKvLengths, blockTable, cuSeqLens, output, selectedRegionIds, gbsaIdx, workspace, &pipe);
+        IRS_RUN_SCORE_SCHEDULE(INDEXER_REGION_SCORE_TILING_KEY_PAGED_MASK3_MODEL_DECODE);
         return;
     }
 #endif
     if (TILING_KEY_IS(INDEXER_REGION_SCORE_TILING_KEY_PAGED_MASK3_ADAPTIVE_RESIDENT)) {
-        GET_TILING_DATA_WITH_STRUCT(PagedTilingData, residentTiling, tiling);
-#if defined(ORIG_DTYPE_QUERY) && defined(DT_FLOAT16) && defined(DT_BF16) && \
-    ((ORIG_DTYPE_QUERY == DT_FLOAT16) || (ORIG_DTYPE_QUERY == DT_BF16))
-        if ((residentTiling.selectionConfig & IndexerRegionScore::Block::kSelectionKeepMask) ==
-            IndexerRegionScore::FusedSelect::kNativeTopK) {
-            ResidentScore::Run<true, false, Native512TopKStrategy>(residentTiling, query, weights,
-                pagedKeySummary, actualKvLengths, blockTable, cuSeqLens,
-                output, selectedRegionIds, gbsaIdx, workspace, &pipe);
-        } else {
-            ResidentScore::Run<true>(residentTiling, query, weights, pagedKeySummary,
-                actualKvLengths, blockTable, cuSeqLens, output, selectedRegionIds, gbsaIdx, workspace, &pipe);
-        }
-#else
-        ResidentScore::Run<true>(residentTiling, query, weights, pagedKeySummary,
-            actualKvLengths, blockTable, cuSeqLens, output, selectedRegionIds, gbsaIdx, workspace, &pipe);
-#endif
+        IRS_RUN_SCORE_SCHEDULE(INDEXER_REGION_SCORE_TILING_KEY_PAGED_MASK3_ADAPTIVE_RESIDENT);
         return;
     }
     if (TILING_KEY_IS(INDEXER_REGION_SCORE_TILING_KEY_PAGED_MASK3_TOPK)) {
-#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510) && \
-    defined(ORIG_DTYPE_QUERY) && defined(DT_FLOAT16) && defined(DT_BF16) && \
-    ((ORIG_DTYPE_QUERY == DT_FLOAT16) || (ORIG_DTYPE_QUERY == DT_BF16))
-        if constexpr (sizeof(QkInputType) == 2U) {
-            auto data = reinterpret_cast<__gm__ uint32_t *>(tiling);
-            const uint32_t proxyDim = data[offsetof(PagedTilingData, proxyDim) / sizeof(uint32_t)];
-            const uint32_t selection = data[offsetof(PagedTilingData, selectionConfig) / sizeof(uint32_t)];
-            if (proxyDim == 256U && (selection & IndexerRegionScore::Block::kSelectionKeepMask) ==
-            IndexerRegionScore::FusedSelect::kNativeTopK) {
-                RunWithStrategies<PagedCacheStrategy, RightDownCausalMaskStrategy, Native512TopKStrategy>(
-                    query, weights, keySummary, actualKvLengths, pagedKeySummary, blockTable,
-                    cuSeqLens, output, selectedRegionIds, gbsaIdx, workspace, tiling, &pipe);
-                return;
-            }
-        }
-#endif
-        RunWithStrategies<PagedCacheStrategy, RightDownCausalMaskStrategy, FusedTopKStrategy>(
-            query, weights, keySummary, actualKvLengths, pagedKeySummary, blockTable,
-            cuSeqLens, output, selectedRegionIds, gbsaIdx, workspace, tiling, &pipe);
+        IRS_RUN_SCORE_SCHEDULE(INDEXER_REGION_SCORE_TILING_KEY_PAGED_MASK3_TOPK);
         return;
     }
     if (TILING_KEY_IS(INDEXER_REGION_SCORE_TILING_KEY_PAGED_MASK0_QUERY_RESIDENT)) {
-        GET_TILING_DATA_WITH_STRUCT(PagedTilingData, residentTiling, tiling);
-        ResidentScore::Run<false, true>(residentTiling, query, weights, pagedKeySummary,
-            actualKvLengths, blockTable, cuSeqLens, output, selectedRegionIds, gbsaIdx, workspace, &pipe);
+        IRS_RUN_SCORE_SCHEDULE(INDEXER_REGION_SCORE_TILING_KEY_PAGED_MASK0_QUERY_RESIDENT);
         return;
     }
     if (TILING_KEY_IS(INDEXER_REGION_SCORE_TILING_KEY_PAGED_MASK0_ADAPTIVE_RESIDENT)) {
-        GET_TILING_DATA_WITH_STRUCT(PagedTilingData, residentTiling, tiling);
-        ResidentScore::Run<false>(residentTiling, query, weights, pagedKeySummary,
-            actualKvLengths, blockTable, cuSeqLens, output, selectedRegionIds, gbsaIdx, workspace, &pipe);
+        IRS_RUN_SCORE_SCHEDULE(INDEXER_REGION_SCORE_TILING_KEY_PAGED_MASK0_ADAPTIVE_RESIDENT);
         return;
     }
+#undef IRS_RUN_SCORE_SCHEDULE
 }

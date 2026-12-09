@@ -1,11 +1,15 @@
 // Shared page-table DMA and descriptor encoding. Packed Key also stages its local half.
-#if IRS_SPLIT_KEY_PAGE_DMA
 class PageDmaProducer {
 public:
     __aicore__ inline PageDmaProducer(const PagedTilingData &t, TPipe *pipe) : t_(t), pipe_(pipe) {}
 
+#if IRS_SPLIT_KEY_PAGE_DMA
     __aicore__ inline void Init(GM_ADDR table, GM_ADDR key)
+#else
+    __aicore__ inline void Init(GM_ADDR table)
+#endif
     {
+#if IRS_SPLIT_KEY_PAGE_DMA
         pipe_->InitBuffer(keyHalf_, 256U * 256U);
         pipe_->InitBuffer(keyNz_, 2U * kKeyNzPanelBytes);
         key_.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t *>(key));
@@ -14,26 +18,18 @@ public:
         keyHalfFree_ = pipe_->AllocEventID<HardEvent::MTE3_MTE2>();
         SetFlag<HardEvent::MTE3_MTE2>(keyHalfFree_);
         AscendC::CrossCoreWaitFlag<4, PIPE_S>(kSplitKeyAddressesReady);
+#endif
         pipe_->InitBuffer(tableBuffer_, 128U);
         meta_.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(table));
         pageReady_ = pipe_->AllocEventID<HardEvent::MTE2_S>();
     }
 
+#if IRS_SPLIT_KEY_PAGE_DMA
     __aicore__ inline void BeginBand(uint32_t firstMacro)
     {
         bandFirstMacro_ = firstMacro;
-#else
-class PageDmaProducer {
-public:
-    __aicore__ inline PageDmaProducer(const PagedTilingData &t, TPipe *pipe) : t_(t), pipe_(pipe) {}
-
-    __aicore__ inline void Init(GM_ADDR table)
-    {
-        pipe_->InitBuffer(tableBuffer_, 128U);
-        meta_.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(table));
-        pageReady_ = pipe_->AllocEventID<HardEvent::MTE2_S>();
-#endif
     }
+#endif
 
     __aicore__ inline void IssuePageTable(uint32_t request, uint32_t macro, uint32_t ordinal)
     {
@@ -92,37 +88,27 @@ public:
             return;
         }
         constexpr uint32_t aicPages = 16U;
-        uint32_t count = 0U;
-        uint32_t i = 0U;
-        for (; i < aicPages;) {
 #else
             return;
         }
+        constexpr uint32_t aicPages = 32U;
+#endif
         uint32_t count = 0U;
         uint32_t i = 0U;
-        for (; i < 32U;) {
-#endif
+        for (; i < aicPages;) {
             const uint32_t current = static_cast<uint32_t>(page[i]);
             if (current >= t_.numPhysicalPages) {
                 break;
             }
             uint32_t matrices = 1U;
             uint64_t sourceStride = 0U;
-#if IRS_SPLIT_KEY_PAGE_DMA
             if (i + 1U < aicPages) {
-#else
-            if (i + 1U < 32U) {
-#endif
                 const uint32_t next = static_cast<uint32_t>(page[i + 1U]);
                 if (next > current && next < t_.numPhysicalPages) {
                     const uint32_t delta = next - current;
                     sourceStride = static_cast<uint64_t>(delta) * t_.cacheStridePage;
                     matrices = 2U;
-#if IRS_SPLIT_KEY_PAGE_DMA
                     while (i + matrices < aicPages) {
-#else
-                    while (i + matrices < 32U) {
-#endif
                         const uint32_t following = static_cast<uint32_t>(page[i + matrices]);
                         const uint32_t previous = static_cast<uint32_t>(page[i + matrices - 1U]);
                         if (following >= t_.numPhysicalPages || following <= previous ||

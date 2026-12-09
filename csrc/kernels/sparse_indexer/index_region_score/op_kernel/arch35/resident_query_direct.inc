@@ -26,7 +26,6 @@ constexpr uint32_t kDecodeColumns = static_cast<uint32_t>(kDecodeHistory) / kDec
 constexpr uint32_t kDimension = PAGED_D;
 constexpr uint32_t kSlots = PAGED_PIPE_SLOTS;
 constexpr uint32_t kWeightPitch = PAGED_H4_WEIGHT_ROW_STRIDE;
-constexpr uint32_t kSharedRows = kRowsPerVec * kHeadCount;
 static_assert((kSlots * (kQueryBand * kHeadCount + kMacroColumns)) * kDimension <= 512U * 1024U);
 
 #define IRS_ADAPTIVE_RESIDENT_WORK 0

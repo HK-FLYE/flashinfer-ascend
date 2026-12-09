@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdlib>
 #include "host_checks.h"
 #include "exe_graph/runtime/tiling_context.h"
 #include "../include/arch35/tiling_data_def.h"
@@ -27,7 +28,12 @@ inline ge::graphStatus ValidateSelectionConfig(gert::TilingContext *context, int
 
 inline uint32_t SelectionConfig(uint32_t topK, bool aligned, bool gbsa)
 {
+    // This isolated benchmark build selects the traversal without changing the ABI.
+    const char *requested = std::getenv("IRS_ABLATION_TOKEN_MAJOR");
+    const uint32_t tokenOrder = requested != nullptr && requested[0] == '1' && requested[1] == '\0'
+        ? IndexerRegionScore::kSelectionTokenMajor : 0U;
     return topK | IndexerRegionScore::kSelectionRegionIdOrder |
+        tokenOrder |
         (static_cast<uint32_t>(aligned) << 17U) |
         (gbsa ? IndexerRegionScore::kSelectionGbsaOutput : 0U);
 }

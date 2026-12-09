@@ -12,16 +12,6 @@
 
 namespace SparseIndexer::Common::Block {
 
-namespace detail {
-
-template <class T, class U>
-CATLASS_DEVICE constexpr uint32_t CeilDiv(const T& value, const U& divisor)
-{
-    return divisor == 0 ? 0 : static_cast<uint32_t>((value + divisor - 1) / divisor);
-}
-
-} // namespace detail
-
 /**
  * Generic scheduler over a variant-owned schedule policy. The policy owns the
  * cursor state and the mapping to its own Coord type; the scheduler never
@@ -46,61 +36,6 @@ public:
 
 private:
     State state_{};
-};
-
-/**
- * Common request-source scheduler. The request ranges come from a
- * variant-specific source; the schedule policy owns Coord and may differ per
- * indexer variant.
- */
-template <class RequestRangeSource_, class SchedulePolicy_>
-class BlockSchedule {
-public:
-    using RequestRangeSource = RequestRangeSource_;
-    using SchedulePolicy = SchedulePolicy_;
-    using Coord = typename SchedulePolicy::Coord;
-
-    struct Params {
-        typename SchedulePolicy::Params policy{};
-        RequestRangeSource source{};
-    };
-
-    CATLASS_DEVICE
-    explicit BlockSchedule(Params const& params)
-        : source_(params.source), policy_(params.policy)
-    {
-        totalMmadTasks_ = SchedulePolicy::CountMmad(source_, policy_);
-        nextMmadTask_ = block_idx;
-    }
-
-    CATLASS_DEVICE
-    bool Next(Coord& coord)
-    {
-        if (nextMmadTask_ >= totalMmadTasks_) {
-            return false;
-        }
-        const uint64_t taskId = nextMmadTask_;
-        nextMmadTask_ += block_num;
-        return SchedulePolicy::FindMmad(source_, policy_, taskId, coord);
-    }
-
-    CATLASS_DEVICE
-    RequestRangeSource const& source() const
-    {
-        return source_;
-    }
-
-    CATLASS_DEVICE
-    typename SchedulePolicy::Params const& policy() const
-    {
-        return policy_;
-    }
-
-private:
-    RequestRangeSource source_{};
-    typename SchedulePolicy::Params policy_{};
-    uint64_t totalMmadTasks_{0};
-    uint64_t nextMmadTask_{0};
 };
 
 } // namespace SparseIndexer::Common::Block

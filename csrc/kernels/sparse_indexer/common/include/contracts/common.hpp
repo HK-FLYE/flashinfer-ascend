@@ -12,8 +12,6 @@
 
 namespace SparseIndexer::Common {
 
-inline constexpr uint32_t kMaxBatch = 16;
-
 template <class T, class U>
 CATLASS_HOST_DEVICE constexpr uint32_t AlignUp(const T& value, const U& alignment)
 {

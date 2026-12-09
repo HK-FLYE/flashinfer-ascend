@@ -4,6 +4,7 @@
 #include "resident_score_ops.hpp"
 
 #include "block/block_schedule.hpp"
+#include "block/score_schedule.hpp"
 #include "catlass/gemm/tile/tile_mmad.hpp"
 
 namespace IndexerRegionScorePaged::ResidentScore {
@@ -28,7 +29,6 @@ constexpr uint32_t kDimension = PAGED_D;
 constexpr uint32_t kSlots = PAGED_PIPE_SLOTS;
 constexpr uint32_t kOperandSlots = PAGED_OPERAND_SLOTS;
 constexpr uint32_t kWeightPitch = PAGED_H4_WEIGHT_ROW_STRIDE;
-constexpr uint32_t kSharedRows = kRowsPerVec * kHeadCount;
 static_assert((kSlots * (kQueryBand * kHeadCount + kMacroColumns)) * kDimension * kQkElementBytes <= 512U * 1024U);
 
 #define IRS_ADAPTIVE_RESIDENT_WORK 1
@@ -48,12 +48,7 @@ __aicore__ __attribute__((noinline)) inline void RunResidentCube(
     stage.Init(q, k, table, cu);
     using Policy = TaskPolicy<Mode, Causal>;
     SparseIndexer::Common::Block::BlockScheduler<Policy> tasks(Policy::Own(t, cu, kv, GetBlockIdx()));
-    WorkCoord work;
-    while (tasks.Next(work)) {
-        VisitBand<Causal>(t, work, stage);
-        stage.FinishBand();
-    }
-    stage.Finish();
+    ProcessResidentBands<true, Causal>(t, tasks, stage);
 }
 
 template <Residency Mode, bool Causal>
@@ -65,11 +60,7 @@ __aicore__ __attribute__((noinline)) inline void RunResidentVector(
     using Policy = TaskPolicy<Mode, Causal>;
     SparseIndexer::Common::Block::BlockScheduler<Policy> tasks(
         Policy::Own(t, cu, kv, GetBlockIdx() / GetTaskRation()));
-    WorkCoord work;
-    while (tasks.Next(work)) {
-        VisitBand<Causal>(t, work, stage);
-    }
-    stage.Finish();
+    ProcessResidentBands<false, Causal>(t, tasks, stage);
 }
 
 // Estimate source movement using the actual request boundaries. The short-Query
@@ -131,11 +122,7 @@ __aicore__ __attribute__((always_inline)) inline void RunResidentBatches(
     PagedTilingData t = tiling;
     uint32_t begin = 0U;
     do {
-        if (t.batchTokens != 0U) {
-            t.batchBegin = begin;
-            t.batchCount = PagedMin(t.batchTokens, t.totalTokens - begin);
-            output = workspace + t.scorePoolOffset;
-        }
+        ResidentScoreOps::BeginBatch(t, begin, workspace, output);
         if ASCEND_IS_AIC {
             if (mode == Residency::Rotate) {
                 RunResidentCube<Residency::Rotate, Causal, KeyAdapter>(t, q, key, table, cu, kv, pipe);
@@ -154,21 +141,7 @@ __aicore__ __attribute__((always_inline)) inline void RunResidentBatches(
             }
         }
         SelectionStrategy::Run(output, kv, cu, ids, gbsaIdx, workspace, t, t.reservedStride0, pipe);
-        if (t.batchTokens == 0U) {
-            return;
-        }
-        Sync::GlobalBarrier();
-        begin += t.batchCount;
-        if (begin < t.totalTokens) {
-            pipe->Reset();
-            if ASCEND_IS_AIC {
-                for (uint32_t i = 0U; i < 3U; ++i) {
-                    // TPipe retains the original M_MTE1 permits across Reset.
-                    (void)pipe->AllocEventID<HardEvent::M_MTE1>();
-                }
-            }
-        }
-    } while (begin < t.totalTokens);
+    } while (ResidentScoreOps::AdvanceBatch<Sync>(t, begin, pipe));
 }
 
 // Compile the strided Cube batch instantiation separately from the compact and AIV paths.
