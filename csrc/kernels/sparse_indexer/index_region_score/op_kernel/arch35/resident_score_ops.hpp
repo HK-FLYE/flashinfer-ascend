@@ -1,7 +1,55 @@
 #ifndef FLASHINFER_IRS_RESIDENT_SCORE_OPS_HPP
 #define FLASHINFER_IRS_RESIDENT_SCORE_OPS_HPP
 
+namespace IndexerRegionScorePaged {
+
+struct TopKRequestCosts {
+    uint32_t values[32];
+    uint32_t count = 0U;
+    bool valid = true;
+    bool uniform = true;
+
+    __aicore__ inline void Observe(uint32_t request, uint32_t begin, uint32_t end, uint32_t visible)
+    {
+        valid = valid && request == count && request < 32U &&
+            begin == request * 4U && end == (request + 1U) * 4U;
+        if (!valid) return;
+        // Reuse Score's exact visible length, including the streaming seed cost.
+        values[request] = visible + (visible > SparseTopK::kMaxElements ?
+            IndexerRegionScore::FusedSelect::kRadixTile : 0U);
+        uniform = uniform && (request == 0U || values[request] == values[0U]);
+        ++count;
+    }
+};
+
+} // namespace IndexerRegionScorePaged
+
 namespace IndexerRegionScorePaged::ResidentScoreOps {
+
+__aicore__ __attribute__((always_inline)) inline void BeginBatch(
+    PagedTilingData &t, uint32_t begin, GM_ADDR workspace, GM_ADDR &output)
+{
+    if (t.batchTokens != 0U) {
+        t.batchBegin = begin;
+        t.batchCount = PagedMin(t.batchTokens, t.totalTokens - begin);
+        output = workspace + t.scorePoolOffset;
+    }
+}
+
+template <class Sync>
+__aicore__ __attribute__((always_inline)) inline bool AdvanceBatch(
+    const PagedTilingData &t, uint32_t &begin, TPipe *pipe)
+{
+    if (t.batchTokens == 0U) {
+        return false;
+    }
+    Sync::GlobalBarrier();
+    begin += t.batchCount;
+    if (begin < t.totalTokens) {
+        ResetScorePipe(pipe);
+    }
+    return begin < t.totalTokens;
+}
 
 __aicore__ __attribute__((always_inline)) inline void LoadNz(LocalTensor<QkInputType> dst, LocalTensor<QkInputType> src,
                                     uint32_t rowStart, uint32_t pitch, uint32_t rows)
@@ -80,18 +128,7 @@ __aicore__ __attribute__((always_inline)) inline void PublishScore(
         CrossCoreWaitFlag<Sync::kSyncMode, PIPE_FIX>(Sync::kVecToCube + slot);
     }
     FixpipeParamsC310<CO2Layout::ROW_MAJOR> params;
-    params.mSize = m;
-    params.nSize = n;
-    params.srcStride = m;
-    params.dstStride = PAGED_NR;
-    params.dualDstCtl = DUAL ? 1U : 0U;
-    params.reluEn = !DUAL;
-    if constexpr (!DUAL) {
-        params.subBlockId = 0U;
-    }
-    params.params.ndNum = 1U;
-    params.params.srcNdStride = 0U;
-    params.params.dstNdStride = 0U;
+    RegionScoreBlockMmad::InitFixpipe<DUAL>(params, m, n, m);
     Fixpipe<float, float, PAGED_FIX_TO_UB_ROW_MAJOR>(destination, source, params);
     if constexpr (DUAL) {
         Sync::AicArriveCubeDone(slot);

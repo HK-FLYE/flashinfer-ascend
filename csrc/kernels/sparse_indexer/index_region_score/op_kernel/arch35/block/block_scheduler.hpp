@@ -2,6 +2,7 @@
 #define INDEXER_REGION_SCORE_BLOCK_SCHEDULER_HPP
 
 #include "block/block_schedule.hpp"
+#include "block/score_schedule.hpp"
 
 namespace IndexerRegionScorePaged {
 

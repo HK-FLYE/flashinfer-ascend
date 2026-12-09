@@ -2,7 +2,6 @@
 #define INDEXER_REGION_SCORE_BLOCK_KEY_LOADER_HPP
 
 #include <cstdint>
-#include "stage_registry.hpp"
 #include "kernel_operator.h"
 #include "../../../include/arch35/tiling_data_def.h"
 #include "catlass/arch/arch.hpp"
@@ -32,8 +31,6 @@ constexpr uint32_t kPagedKeyMacro = kQkElementBytes == 1U ? 512U : 256U;
 constexpr uint32_t kPagedMaxPagesPerMacro = kPagedKeyMacro; // 页大小 S 至少为 1
 constexpr uint32_t kPagedProxyDim = 256U;
 constexpr uint32_t kPagedInputC0 = 32U / kQkElementBytes;
-// FP8 NZ uses 32 elements per C0; typed paths derive C0 from the element size.
-constexpr uint32_t kPagedFp8C0 = 32U;
 constexpr uint32_t kPagedNAlignment = 16U;
 constexpr uint32_t kPagedKeyL1Bytes = kPagedKeyMacro * kPagedProxyDim * kQkElementBytes;
 constexpr uint32_t kPagedKeyL1Slots = 2U;
@@ -131,6 +128,22 @@ protected:
 
 using KeyResidentAdapterBase = KeyResidentAdapterStorage<>;
 
+__aicore__ inline Nd2NzParams MakeKeyCopyParams(uint32_t rows, uint32_t dimension,
+    uint32_t alignedRows, uint32_t destinationStride = 0U, uint32_t matrices = 1U,
+    uint64_t sourceStride = 0U)
+{
+    Nd2NzParams copy;
+    copy.ndNum = matrices;
+    copy.nValue = rows;
+    copy.dValue = dimension;
+    copy.srcNdMatrixStride = sourceStride;
+    copy.srcDValue = dimension;
+    copy.dstNzC0Stride = alignedRows;
+    copy.dstNzNStride = 1U;
+    copy.dstNzMatrixStride = destinationStride;
+    return copy;
+}
+
 template <class Element>
 struct BlockKeyLoader {
     using Source = Catlass::Gemm::GemmType<Element, Catlass::layout::RowMajor>;
@@ -149,15 +162,8 @@ struct BlockKeyLoader {
                    static_cast<uint32_t>(sourceMatrixStride), 1U, destinationMatrixStride, alignedRows);
             return;
         }
-        AscendC::Nd2NzParams params;
-        params.ndNum = matrixCount;
-        params.nValue = rows;
-        params.dValue = dimension;
-        params.srcNdMatrixStride = sourceMatrixStride;
-        params.srcDValue = dimension;
-        params.dstNzC0Stride = alignedRows;
-        params.dstNzNStride = 1U;
-        params.dstNzMatrixStride = destinationMatrixStride;
+        const auto params = MakeKeyCopyParams(rows, dimension, alignedRows,
+            destinationMatrixStride, matrixCount, sourceMatrixStride);
         AscendC::DataCopy(destination, source, params);
     }
 
@@ -170,11 +176,23 @@ struct BlockKeyLoader {
     }
 };
 
-} // namespace IndexerRegionScorePaged
-
 // 版权所有 (c) 2026 华为技术有限公司，遵循 CANN 开源软件许可协议 2.0。
-namespace IndexerRegionScorePaged {
-using namespace AscendC;
+
+__aicore__ __attribute__((always_inline)) inline bool ReadKeyRequestSpan(const GlobalTensor<int32_t> &cuSeqLens,
+    uint32_t totalTokens, uint32_t request, uint32_t &begin, uint32_t &end)
+{
+    // 此路径运行于 AIC Scalar，直接读取 cu_seqlens 和 block-table，避免搬运标量元数据导致 AIC/AIV 工作列表不一致。
+    const int32_t tokenBegin = cuSeqLens.GetValue(request);
+    const int32_t tokenEnd = cuSeqLens.GetValue(request + 1U);
+    // Host 仅能校验 cu_seq_lens.shape == N+1；此处继续校验数值以避免生成无效 Q GM 地址。
+    if (tokenBegin < 0 || tokenEnd < tokenBegin ||
+        static_cast<uint32_t>(tokenEnd) > totalTokens) {
+        return false;
+    }
+    begin = static_cast<uint32_t>(tokenBegin);
+    end = static_cast<uint32_t>(tokenEnd);
+    return true;
+}
 
 // 连续缓存适配 KeyResidentCompute 所需的 Key 准备接口，计算流程共用。
 class ScalarContinuousKeyResidentAdapter final : public KeyResidentAdapterBase {
@@ -225,15 +243,7 @@ public:
             end = tiling_.totalTokens;
             return true;
         }
-        const int32_t first = cuSeqLensGm_.GetValue(request);
-        const int32_t last = cuSeqLensGm_.GetValue(request + 1U);
-        if (first < 0 || last < first ||
-            static_cast<uint32_t>(last) > tiling_.totalTokens) {
-            return false;
-        }
-        begin = static_cast<uint32_t>(first);
-        end = static_cast<uint32_t>(last);
-        return true;
+        return ReadKeyRequestSpan(cuSeqLensGm_, tiling_.totalTokens, request, begin, end);
     }
 
 private:
@@ -242,9 +252,6 @@ private:
     GlobalTensor<int32_t> cuSeqLensGm_;
 };
 
-} // 命名空间 IndexerRegionScorePaged
-
-namespace IndexerRegionScorePaged {
 struct ContinuousCacheStrategy {
     static constexpr bool IS_PAGED = false;
     using Adapter = ScalarContinuousKeyResidentAdapter;
@@ -257,22 +264,47 @@ struct ContinuousCacheStrategy {
     }
 };
 
-} // 命名空间 IndexerRegionScorePaged
-
-namespace IndexerRegionScore::Block {
-template <>
-struct StageImplementation<Stage::KeyCache, KeyCachePolicy<KeyCacheKind::Continuous>> {
-    using Type = IndexerRegionScorePaged::ContinuousCacheStrategy;
-};
-} // namespace IndexerRegionScore::Block
-
-
 // 版权所有 (c) 2026 华为技术有限公司，遵循 CANN 开源软件许可协议 2.0。
 
 
 // 本文件实现分页缓存的 Key 常驻 Scalar 元数据路径及 GM 到 L1 的 NZ 适配。
-namespace IndexerRegionScorePaged {
-using namespace AscendC;
+
+constexpr uint32_t kCachedPageIds = 256U / sizeof(int32_t);
+
+struct CachedPageRuns {
+    bool valid;
+    bool affine;
+    bool adjacent;
+    int64_t delta;
+};
+
+template <bool ForwardOnly, bool TrackAdjacent>
+__aicore__ inline CachedPageRuns ScanCachedPageRuns(GlobalTensor<int32_t> table,
+    uint64_t first, uint32_t count, uint32_t physicalPages, bool enabled,
+    bool checkAffine, int32_t *pages)
+{
+    CachedPageRuns runs{enabled, enabled && count > 1U, false, 0};
+    if (enabled) {
+        for (uint32_t i = 0U; i < count; ++i) {
+            const int32_t page = table.GetValue(first + i);
+            pages[i] = page;
+            if (checkAffine && i > 0U) {
+                const int64_t delta = static_cast<int64_t>(page) - pages[i - 1U];
+                if (i == 1U) {
+                    runs.delta = delta;
+                }
+                runs.affine = runs.affine && (!ForwardOnly || delta > 0) && delta == runs.delta;
+            }
+            runs.valid = runs.valid && page >= 0 && static_cast<uint32_t>(page) < physicalPages;
+            if constexpr (TrackAdjacent) {
+                if (i > 0U && static_cast<int64_t>(page) == static_cast<int64_t>(pages[i - 1U]) + 1) {
+                    runs.adjacent = true;
+                }
+            }
+        }
+    }
+    return runs;
+}
 
 __aicore__ inline bool UseStridedPagedKeyCopy(uint64_t pageStride, uint64_t regionStride,
     uint32_t pageRows, uint32_t dimension, uint32_t physicalPages, uint32_t regions)
@@ -302,58 +334,34 @@ __aicore__ __attribute__((noinline)) inline uint32_t CopyStridedPagedKeyMacro(
     const uint32_t dimension = QkInputDim(tiling);
     const uint64_t tableBase = static_cast<uint64_t>(request) * tiling.blockTableStrideRequest + firstPage;
     const uint32_t destinationPageStride = rowsPerPage * kPagedInputC0;
-    constexpr uint32_t kCachedPages = 256U / sizeof(int32_t);
-    int32_t pageIds[kCachedPages];
+    int32_t pageIds[kCachedPageIds];
     const bool fullSlot = firstOffset == 0U && kCount == kPagedKeyMacro &&
         alignedRows == kPagedKeyMacro && kCount % rowsPerPage == 0U &&
         static_cast<uint64_t>(kCount) * dimension * sizeof(QkInputType) == slotBytes;
-    const bool cachePages = fullSlot && pageCount <= kCachedPages;
-    bool allValid = cachePages;
-    bool affine = cachePages && pageCount > 1U;
-    int64_t pageDelta = 0;
-    if (cachePages) {
-        for (uint32_t i = 0U; i < pageCount; ++i) {
-            const int32_t page = table.GetValue(tableBase + i);
-            pageIds[i] = page;
-            allValid = allValid && page >= 0 && static_cast<uint32_t>(page) < tiling.numPhysicalPages;
-            if (i > 0U) {
-                const int64_t delta = static_cast<int64_t>(page) - pageIds[i - 1U];
-                if (i == 1U) {
-                    pageDelta = delta;
-                }
-                affine = affine && delta == pageDelta;
-            }
-        }
-    }
-    if (!allValid) {
+    const bool cachePages = fullSlot && pageCount <= kCachedPageIds;
+    const auto runs = ScanCachedPageRuns<false, false>(table, tableBase, pageCount,
+        tiling.numPhysicalPages, cachePages, true, pageIds);
+    if (!runs.valid) {
         InitConstValueParams<uint16_t> clear(1U, static_cast<uint16_t>(slotBytes / 32U), 0U, 0U);
         InitConstValue(destination.template ReinterpretCast<uint16_t>(), clear);
         PipeBarrier<PIPE_MTE2>();
     }
-    Nd2NzParams copy;
-    copy.ndNum = 1U;
-    copy.nValue = rowsPerPage;
-    copy.dValue = dimension;
-    copy.srcNdMatrixStride = 0U;
-    copy.srcDValue = dimension;
-    copy.dstNzC0Stride = alignedRows;
-    copy.dstNzNStride = 1U;
-    copy.dstNzMatrixStride = destinationPageStride;
-    if (allValid && affine && pageDelta > 0 && sourceBounds) {
+    auto copy = MakeKeyCopyParams(rowsPerPage, dimension, alignedRows, destinationPageStride);
+    if (runs.valid && runs.affine && runs.delta > 0 && sourceBounds) {
         copy.ndNum = pageCount;
-        copy.srcNdMatrixStride = static_cast<uint64_t>(pageDelta) * tiling.cacheStridePage;
+        copy.srcNdMatrixStride = static_cast<uint64_t>(runs.delta) * tiling.cacheStridePage;
         const uint64_t sourceOffset = static_cast<uint64_t>(static_cast<uint32_t>(pageIds[0])) *
             tiling.cacheStridePage;
         DataCopy(destination, source[sourceOffset], copy);
         return 1U;
     }
-    if (allValid) {
+    if (runs.valid) {
         uint32_t copies = 0U;
         for (uint32_t i = 0U; i < pageCount;) {
             const uint32_t page = static_cast<uint32_t>(pageIds[i]);
             uint32_t count = 1U;
             copy.srcNdMatrixStride = 0U;
-            if (sourceBounds && !affine && i + 1U < pageCount && pageIds[i + 1U] > pageIds[i]) {
+            if (sourceBounds && !runs.affine && i + 1U < pageCount && pageIds[i + 1U] > pageIds[i]) {
                 count = 2U;
                 const uint32_t delta = static_cast<uint32_t>(pageIds[i + 1U]) - page;
                 copy.srcNdMatrixStride = static_cast<uint64_t>(delta) * tiling.cacheStridePage;
@@ -504,14 +512,18 @@ public:
             }
         }
         if (runCount == 0U) {
-            runCount = ScanOneMacroPageRuns(request, kStart, kCount, slot, kRowsAlign);
+            if constexpr (STRIDED) {
+                runCount = CopyStridedPagedKeyMacro(tiling_, kL1_[slot], pagedKeySummaryGm_,
+                    blockTableGm_, request, kStart, kCount, kRowsAlign, kSlotBytes,
+                    affineSourceBounds_);
+            } else {
+                runCount = ScanStandardMacroPageRuns(request, kStart, kCount, slot, kRowsAlign);
+            }
         }
         if (runCount == 0U) {
             // Host Tiling 保证此错误不可达；仍填零 K 宏以免 AIC/AIV 遍历失步并在 C_READY 死锁。
             ZeroKeyL1Slot(slot);
-            SetFlag<HardEvent::MTE2_MTE1>(keyReady_[slot]);
-            keySlotState_[slot] = kKeySlotReady;
-            return 1U;
+            runCount = 1U;
         }
         SetFlag<HardEvent::MTE2_MTE1>(keyReady_[slot]);
         keySlotState_[slot] = kKeySlotReady;
@@ -532,7 +544,8 @@ public:
 
     __aicore__ inline bool GetRequestTokenSpan(uint32_t request, uint32_t &begin, uint32_t &end)
     {
-        return request < tiling_.numRequests && LoadRequestTokenSpan(request, begin, end);
+        return request < tiling_.numRequests &&
+            ReadKeyRequestSpan(cuSeqLensGm_, tiling_.totalTokens, request, begin, end);
     }
 
 private:
@@ -553,13 +566,7 @@ private:
         AscendC::CrossCoreWaitFlag<4, PIPE_S>(kPageDmaReady + peerOffset);
         const auto *msg = PageDmaRing() + sequence++ % kPageDmaDepth;
         const uint32_t count = msg->count;
-        Nd2NzParams copy;
-        copy.nValue = 16U;
-        copy.dValue = 256U;
-        copy.srcDValue = 256U;
-        copy.dstNzC0Stride = 512U;
-        copy.dstNzNStride = 1U;
-        copy.dstNzMatrixStride = 16U * kPagedInputC0;
+        auto copy = MakeKeyCopyParams(16U, 256U, 512U, 16U * kPagedInputC0);
         for (uint32_t i = 0U; i < count; ++i) {
             const uint64_t header = msg->packed[i][0];
             if constexpr (SHARED_DMA) {
@@ -602,21 +609,6 @@ private:
         return left < right ? left : right;
     }
 
-    __aicore__ inline bool LoadRequestTokenSpan(uint32_t request, uint32_t &begin, uint32_t &end)
-    {
-        // 此路径运行于 AIC Scalar，直接读取 cu_seqlens 和 block-table，避免搬运标量元数据导致 AIC/AIV 工作列表不一致。
-        const int32_t tokenBegin = cuSeqLensGm_.GetValue(request);
-        const int32_t tokenEnd = cuSeqLensGm_.GetValue(request + 1U);
-        // Host 仅能校验 cu_seq_lens.shape == N+1；此处继续校验数值以避免生成无效 Q GM 地址。
-        if (tokenBegin < 0 || tokenEnd < tokenBegin ||
-            static_cast<uint32_t>(tokenEnd) > tiling_.totalTokens) {
-            return false;
-        }
-        begin = static_cast<uint32_t>(tokenBegin);
-        end = static_cast<uint32_t>(tokenEnd);
-        return true;
-    }
-
     // 分页 L1 适配器共用页段扫描；FP8 NZ 目标行按 row*32 元素定位，而非 row*D。
     __aicore__ inline void CopyContiguousRunToL1(uint32_t slot, uint32_t logicalRow,
                                                  uint32_t runRows, int32_t physicalPage,
@@ -638,181 +630,147 @@ private:
         PipeBarrier<PIPE_MTE2>();
     }
 
-    __aicore__ inline uint32_t ScanOneMacroPageRuns(uint32_t request, uint32_t kStart,
-                                                     uint32_t kCount, uint32_t slot,
-                                                     uint32_t kRowsAlign)
-    {
-        if constexpr (STRIDED) {
-            return CopyStridedPagedKeyMacro(tiling_, kL1_[slot], pagedKeySummaryGm_,
-                blockTableGm_, request, kStart, kCount, kRowsAlign, kSlotBytes,
-                affineSourceBounds_);
-        }
-        // Use the whole-page scanner when macro boundaries are page-aligned.
-        if constexpr (!PARTIAL_PAGES) {
-            return ScanAlignedMacroPageRuns(request, kStart, kCount, slot, kRowsAlign);
-        } else {
-            return ScanPartialMacroPageRuns(request, kStart, kCount, slot, kRowsAlign);
-        }
-    }
-
-    __aicore__ inline uint32_t ScanAlignedMacroPageRuns(uint32_t request, uint32_t kStart,
+    __aicore__ inline uint32_t ScanStandardMacroPageRuns(uint32_t request, uint32_t kStart,
                                                      uint32_t kCount, uint32_t slot,
                                                      uint32_t kRowsAlign)
     {
         const uint32_t firstPage = kStart / tiling_.summariesPerPage;
-        const uint32_t pageCount = (kCount + tiling_.summariesPerPage - 1U) /
+        const uint32_t firstOffset = PARTIAL_PAGES ? kStart % tiling_.summariesPerPage : 0U;
+        const uint32_t pageCount = (firstOffset + kCount + tiling_.summariesPerPage - 1U) /
             tiling_.summariesPerPage;
         if (pageCount == 0U || pageCount > kPagedMaxPagesPerMacro ||
             firstPage > tiling_.pageCols || pageCount > tiling_.pageCols - firstPage) {
             return 0U;
         }
-        // Bound scalar metadata to 256 bytes; smaller pages retain the streaming scanner.
-        constexpr uint32_t kCachedPageIds = 256U / sizeof(int32_t);
-        int32_t pageIds[kCachedPageIds];
-        // Only a full-slot overwrite can benefit from the metadata pre-scan.
-        // Tail, partial-page and smaller-D slots retain the streaming scanner.
-        const bool fullSlotCoverage = kCount == kPagedKeyMacro &&
-            kRowsAlign == kPagedKeyMacro && kStart % tiling_.summariesPerPage == 0U &&
-            kCount % tiling_.summariesPerPage == 0U &&
-            static_cast<uint64_t>(kCount) * QkInputDim(tiling_) * sizeof(QkInputType) == kSlotBytes;
-        const bool cachePages = fullSlotCoverage && pageCount <= kCachedPageIds;
-        bool allPagesValid = cachePages;
-        bool hasAdjacentRun = false;
-        bool affineRun = cachePages && pageCount > 1U;
-        int64_t pageDelta = 0;
-        const uint64_t tableBase = static_cast<uint64_t>(request) *
-            tiling_.blockTableStrideRequest + firstPage;
-        if (cachePages) {
-            for (uint32_t i = 0U; i < pageCount; ++i) {
-                const int32_t page = blockTableGm_.GetValue(tableBase + i);
-                pageIds[i] = page;
-                if constexpr (sizeof(QkInputType) == 2U || sizeof(QkInputType) == 1U) {
-                    if (D128 || QkInputDim(tiling_) == 256U) {
-                        if (i > 0U) {
-                            const int64_t delta = static_cast<int64_t>(page) -
-                                static_cast<int64_t>(pageIds[i - 1U]);
-                            if (i == 1U) {
-                                pageDelta = delta;
-                            }
-                            if constexpr (PAIR_PAGES && sizeof(QkInputType) == 1U) {
-                                affineRun = affineRun && delta == pageDelta;
-                            } else {
-                                affineRun = affineRun && delta > 0 && delta == pageDelta;
-                            }
-                        }
+        if constexpr (!PARTIAL_PAGES) {
+            // Bound scalar metadata to 256 bytes; smaller pages retain the streaming scanner.
+            int32_t pageIds[kCachedPageIds];
+            // Only a full-slot overwrite can benefit from the metadata pre-scan.
+            // Tail, partial-page and smaller-D slots retain the streaming scanner.
+            const bool fullSlotCoverage = kCount == kPagedKeyMacro &&
+                kRowsAlign == kPagedKeyMacro && kStart % tiling_.summariesPerPage == 0U &&
+                kCount % tiling_.summariesPerPage == 0U &&
+                static_cast<uint64_t>(kCount) * QkInputDim(tiling_) * sizeof(QkInputType) == kSlotBytes;
+            const bool cachePages = fullSlotCoverage && pageCount <= kCachedPageIds;
+            const uint64_t tableBase = static_cast<uint64_t>(request) *
+                tiling_.blockTableStrideRequest + firstPage;
+            const auto runs = ScanCachedPageRuns<!(PAIR_PAGES && sizeof(QkInputType) == 1U), true>(
+                blockTableGm_, tableBase, pageCount, tiling_.numPhysicalPages, cachePages,
+                (sizeof(QkInputType) == 2U || sizeof(QkInputType) == 1U) &&
+                    (D128 || QkInputDim(tiling_) == 256U), pageIds);
+            const bool hasAdjacentRun = runs.adjacent && pagesContiguous_;
+            // Skip clear only when legal full pages overwrite every allocated slot byte.
+            // D128 in a D256-sized slot deliberately keeps the conservative clear.
+            const bool fullOverwrite = runs.valid && fullSlotCoverage;
+            if (!fullOverwrite) {
+                ZeroKeyL1Slot(slot);
+            }
+            if constexpr (sizeof(QkInputType) == 2U || sizeof(QkInputType) == 1U) {
+                if (D128 || QkInputDim(tiling_) == 256U) {
+                    // Preserve every original per-page NZ address in one positive-affine multi-ND copy.
+                    // Contiguous delta-one pages keep merged loading; strided delta-one pages use multi-ND.
+                    // Tail, partial, invalid and non-affine macros retain the original loader.
+                    if (fullOverwrite && runs.affine &&
+                        (runs.delta > 1 || (runs.delta == 1 && !pagesContiguous_)) &&
+                        affineSourceBounds_ && static_cast<uint64_t>(runs.delta) < affineMaxPageDelta_) {
+                        const uint64_t sourceOffset =
+                            static_cast<uint64_t>(static_cast<uint32_t>(pageIds[0])) * tiling_.cacheStridePage;
+                        BlockKeyLoader<QkInputType>::CopyNdMatrices(kL1_[slot],
+                            pagedKeySummaryGm_[sourceOffset], tiling_.summariesPerPage,
+                            QkInputDim(tiling_), kRowsAlign, pageCount,
+                            static_cast<uint64_t>(runs.delta) * tiling_.cacheStridePage,
+                            tiling_.summariesPerPage * kPagedInputC0);
+                        return 1U;
                     }
                 }
-                allPagesValid = allPagesValid && page >= 0 &&
-                    static_cast<uint64_t>(page) < tiling_.numPhysicalPages;
-                if (i > 0U && static_cast<int64_t>(page) ==
-                    static_cast<int64_t>(pageIds[i - 1U]) + 1) {
-                    hasAdjacentRun = true;
+            }
+            if constexpr (PAIR_PAGES && sizeof(QkInputType) == 1U) {
+                // Constant non-positive strides cannot form a forward pair.
+                if (fullOverwrite && !hasAdjacentRun && affineSourceBounds_ && !runs.affine) {
+                    const uint32_t destinationPageStride = tiling_.summariesPerPage * kPagedInputC0;
+                    uint32_t copies = 0U;
+                    for (uint32_t i = 0U; i < pageCount;) {
+                        const uint64_t sourceOffset =
+                            static_cast<uint64_t>(static_cast<uint32_t>(pageIds[i])) * tiling_.cacheStridePage;
+                        uint32_t pagesPerCopy = 1U;
+                        uint64_t sourcePageStride = 0U;
+                        if (i + 1U < pageCount) {
+                            const int64_t delta = static_cast<int64_t>(pageIds[i + 1U]) - pageIds[i];
+                            if (delta > 0 && static_cast<uint64_t>(delta) < affineMaxPageDelta_) {
+                                pagesPerCopy = 2U;
+                                sourcePageStride = static_cast<uint64_t>(delta) * tiling_.cacheStridePage;
+                            }
+                        }
+                        // Adjacent logical pages keep their original NZ positions even across a large GM stride.
+                        BlockKeyLoader<QkInputType>::CopyNdMatrices(
+                            kL1_[slot][i * destinationPageStride], pagedKeySummaryGm_[sourceOffset],
+                            tiling_.summariesPerPage, QkInputDim(tiling_), kRowsAlign,
+                            pagesPerCopy, sourcePageStride, destinationPageStride);
+                        i += pagesPerCopy;
+                        ++copies;
+                    }
+                    return copies;
                 }
             }
-        }
-        hasAdjacentRun = hasAdjacentRun && pagesContiguous_;
-        // Skip clear only when legal full pages overwrite every allocated slot byte.
-        // D128 in a D256-sized slot deliberately keeps the conservative clear.
-        const bool fullOverwrite = allPagesValid && fullSlotCoverage;
-        if (!fullOverwrite) {
-            ZeroKeyL1Slot(slot);
-        }
-        if constexpr (sizeof(QkInputType) == 2U || sizeof(QkInputType) == 1U) {
-            if (D128 || QkInputDim(tiling_) == 256U) {
-                // Preserve every original per-page NZ address in one positive-affine multi-ND copy.
-                // Contiguous delta-one pages keep merged loading; strided delta-one pages use multi-ND.
-                // Tail, partial, invalid and non-affine macros retain the original loader.
-                if (fullOverwrite && affineRun &&
-                    (pageDelta > 1 || (pageDelta == 1 && !pagesContiguous_)) &&
-                    affineSourceBounds_ && static_cast<uint64_t>(pageDelta) < affineMaxPageDelta_) {
-                    const uint64_t sourceOffset =
-                        static_cast<uint64_t>(static_cast<uint32_t>(pageIds[0])) * tiling_.cacheStridePage;
-                    BlockKeyLoader<QkInputType>::CopyNdMatrices(kL1_[slot],
-                        pagedKeySummaryGm_[sourceOffset], tiling_.summariesPerPage,
-                        QkInputDim(tiling_), kRowsAlign, pageCount,
-                        static_cast<uint64_t>(pageDelta) * tiling_.cacheStridePage,
-                        tiling_.summariesPerPage * kPagedInputC0);
-                    return 1U;
-                }
-            }
-        }
-        if constexpr (PAIR_PAGES && sizeof(QkInputType) == 1U) {
-            // Constant non-positive strides cannot form a forward pair.
-            if (fullOverwrite && !hasAdjacentRun && affineSourceBounds_ && !affineRun) {
+            if (fullOverwrite && !hasAdjacentRun) {
+                const auto nd2nz = MakeKeyCopyParams(tiling_.summariesPerPage,
+                    QkInputDim(tiling_), kRowsAlign);
                 const uint32_t destinationPageStride = tiling_.summariesPerPage * kPagedInputC0;
-                uint32_t copies = 0U;
-                for (uint32_t i = 0U; i < pageCount;) {
-                    const uint64_t sourceOffset =
-                        static_cast<uint64_t>(static_cast<uint32_t>(pageIds[i])) * tiling_.cacheStridePage;
-                    uint32_t pagesPerCopy = 1U;
-                    uint64_t sourcePageStride = 0U;
-                    if (i + 1U < pageCount) {
-                        const int64_t delta = static_cast<int64_t>(pageIds[i + 1U]) - pageIds[i];
-                        if (delta > 0 && static_cast<uint64_t>(delta) < affineMaxPageDelta_) {
-                            pagesPerCopy = 2U;
-                            sourcePageStride = static_cast<uint64_t>(delta) * tiling_.cacheStridePage;
-                        }
-                    }
-                    // Adjacent logical pages keep their original NZ positions even across a large GM stride.
-                    BlockKeyLoader<QkInputType>::CopyNdMatrices(
-                        kL1_[slot][i * destinationPageStride], pagedKeySummaryGm_[sourceOffset],
-                        tiling_.summariesPerPage, QkInputDim(tiling_), kRowsAlign,
-                        pagesPerCopy, sourcePageStride, destinationPageStride);
-                    i += pagesPerCopy;
-                    ++copies;
+                const uint64_t cacheStridePage = tiling_.cacheStridePage;
+                uint32_t i = 0U;
+                for (; i + 4U <= pageCount; i += 4U) {
+                    const uint64_t sourceOffset0 =
+                        static_cast<uint64_t>(static_cast<uint32_t>(pageIds[i])) * cacheStridePage;
+                    const uint64_t sourceOffset1 =
+                        static_cast<uint64_t>(static_cast<uint32_t>(pageIds[i + 1U])) * cacheStridePage;
+                    const uint64_t sourceOffset2 =
+                        static_cast<uint64_t>(static_cast<uint32_t>(pageIds[i + 2U])) * cacheStridePage;
+                    const uint64_t sourceOffset3 =
+                        static_cast<uint64_t>(static_cast<uint32_t>(pageIds[i + 3U])) * cacheStridePage;
+                    DataCopy(kL1_[slot][i * destinationPageStride],
+                        pagedKeySummaryGm_[sourceOffset0], nd2nz);
+                    DataCopy(kL1_[slot][(i + 1U) * destinationPageStride],
+                        pagedKeySummaryGm_[sourceOffset1], nd2nz);
+                    DataCopy(kL1_[slot][(i + 2U) * destinationPageStride],
+                        pagedKeySummaryGm_[sourceOffset2], nd2nz);
+                    DataCopy(kL1_[slot][(i + 3U) * destinationPageStride],
+                        pagedKeySummaryGm_[sourceOffset3], nd2nz);
                 }
-                return copies;
+                for (; i < pageCount; ++i) {
+                    const uint64_t sourceOffset =
+                        static_cast<uint64_t>(static_cast<uint32_t>(pageIds[i])) * cacheStridePage;
+                    DataCopy(kL1_[slot][i * destinationPageStride],
+                        pagedKeySummaryGm_[sourceOffset], nd2nz);
+                }
+                return pageCount;
             }
-        }
-        if (fullOverwrite && !hasAdjacentRun) {
-            Nd2NzParams nd2nz;
-            nd2nz.ndNum = 1U;
-            nd2nz.nValue = tiling_.summariesPerPage;
-            nd2nz.dValue = QkInputDim(tiling_);
-            nd2nz.srcNdMatrixStride = 0U;
-            nd2nz.srcDValue = QkInputDim(tiling_);
-            nd2nz.dstNzC0Stride = kRowsAlign;
-            nd2nz.dstNzNStride = 1U;
-            nd2nz.dstNzMatrixStride = 0U;
-            const uint32_t destinationPageStride = tiling_.summariesPerPage * kPagedInputC0;
-            const uint64_t cacheStridePage = tiling_.cacheStridePage;
-            uint32_t i = 0U;
-            for (; i + 4U <= pageCount; i += 4U) {
-                const uint64_t sourceOffset0 =
-                    static_cast<uint64_t>(static_cast<uint32_t>(pageIds[i])) * cacheStridePage;
-                const uint64_t sourceOffset1 =
-                    static_cast<uint64_t>(static_cast<uint32_t>(pageIds[i + 1U])) * cacheStridePage;
-                const uint64_t sourceOffset2 =
-                    static_cast<uint64_t>(static_cast<uint32_t>(pageIds[i + 2U])) * cacheStridePage;
-                const uint64_t sourceOffset3 =
-                    static_cast<uint64_t>(static_cast<uint32_t>(pageIds[i + 3U])) * cacheStridePage;
-                DataCopy(kL1_[slot][i * destinationPageStride],
-                    pagedKeySummaryGm_[sourceOffset0], nd2nz);
-                DataCopy(kL1_[slot][(i + 1U) * destinationPageStride],
-                    pagedKeySummaryGm_[sourceOffset1], nd2nz);
-                DataCopy(kL1_[slot][(i + 2U) * destinationPageStride],
-                    pagedKeySummaryGm_[sourceOffset2], nd2nz);
-                DataCopy(kL1_[slot][(i + 3U) * destinationPageStride],
-                    pagedKeySummaryGm_[sourceOffset3], nd2nz);
-            }
-            for (; i < pageCount; ++i) {
-                const uint64_t sourceOffset =
-                    static_cast<uint64_t>(static_cast<uint32_t>(pageIds[i])) * cacheStridePage;
-                DataCopy(kL1_[slot][i * destinationPageStride],
-                    pagedKeySummaryGm_[sourceOffset], nd2nz);
-            }
-            return pageCount;
-        }
 
+            return ScanContiguousPageRuns<false>(tableBase, pageCount, 0U, kCount, slot,
+                kRowsAlign, pageIds, cachePages);
+        } else {
+            // Invalid pages and unused K rows stay zero while valid page runs overwrite them.
+            ZeroKeyL1Slot(slot);
+            const uint64_t tableBase = static_cast<uint64_t>(request) *
+                tiling_.blockTableStrideRequest + firstPage;
+            return ScanContiguousPageRuns<true>(tableBase, pageCount, firstOffset, kCount,
+                slot, kRowsAlign);
+        }
+    }
+
+    template <bool Partial>
+    __aicore__ inline uint32_t ScanContiguousPageRuns(uint64_t tableBase,
+        uint32_t pageCount, uint32_t firstOffset, uint32_t kCount, uint32_t slot,
+        uint32_t kRowsAlign, const int32_t *pageIds = nullptr, bool cachePages = false)
+    {
         uint32_t runCount = 0U;
         for (uint32_t localPage = 0U; localPage < pageCount;) {
-            const int32_t page = cachePages ? pageIds[localPage] :
+            const int32_t page = !Partial && cachePages ? pageIds[localPage] :
                 blockTableGm_.GetValue(tableBase + localPage);
             const bool zeroFill = page < 0 || static_cast<uint64_t>(page) >= tiling_.numPhysicalPages;
             uint32_t length = 1U;
             if (pagesContiguous_ || zeroFill) {
                 while (localPage + length < pageCount) {
-                    const int32_t nextPage = cachePages ? pageIds[localPage + length] :
+                    const int32_t nextPage = !Partial && cachePages ? pageIds[localPage + length] :
                         blockTableGm_.GetValue(tableBase + localPage + length);
                     const bool nextZeroFill = nextPage < 0 ||
                         static_cast<uint64_t>(nextPage) >= tiling_.numPhysicalPages;
@@ -825,57 +783,10 @@ private:
                 }
             }
             if (!zeroFill) {
-                const uint32_t logicalRow = localPage * tiling_.summariesPerPage;
-                const uint32_t rowsRemaining = kCount - logicalRow;
-                const uint32_t runRows = MinValue(length * tiling_.summariesPerPage,
-                                                   rowsRemaining);
-                CopyContiguousRunToL1(slot, logicalRow, runRows, page, kRowsAlign);
-            }
-            ++runCount;
-            localPage += length;
-        }
-        return runCount;
-    }
-
-    __aicore__ inline uint32_t ScanPartialMacroPageRuns(uint32_t request, uint32_t kStart,
-                                                     uint32_t kCount, uint32_t slot,
-                                                     uint32_t kRowsAlign)
-    {
-        const uint32_t firstPage = kStart / tiling_.summariesPerPage;
-        const uint32_t firstOffset = kStart % tiling_.summariesPerPage;
-        const uint32_t pageCount = (firstOffset + kCount + tiling_.summariesPerPage - 1U) /
-            tiling_.summariesPerPage;
-        if (pageCount == 0U || pageCount > kPagedMaxPagesPerMacro ||
-            firstPage > tiling_.pageCols || pageCount > tiling_.pageCols - firstPage) {
-            return 0U;
-        }
-        // 初始化后无效页和未用 K 尾部保持为零，有效物理页段再按需覆盖。
-        ZeroKeyL1Slot(slot);
-
-        uint32_t runCount = 0U;
-        const uint64_t tableBase = static_cast<uint64_t>(request) *
-            tiling_.blockTableStrideRequest + firstPage;
-        for (uint32_t localPage = 0U; localPage < pageCount;) {
-            const int32_t page = blockTableGm_.GetValue(tableBase + localPage);
-            const bool zeroFill = page < 0 || static_cast<uint64_t>(page) >= tiling_.numPhysicalPages;
-            uint32_t length = 1U;
-            if (pagesContiguous_ || zeroFill) {
-                while (localPage + length < pageCount) {
-                    const int32_t nextPage = blockTableGm_.GetValue(tableBase + localPage + length);
-                    const bool nextZeroFill = nextPage < 0 ||
-                        static_cast<uint64_t>(nextPage) >= tiling_.numPhysicalPages;
-                    if (nextZeroFill != zeroFill ||
-                        (!zeroFill && static_cast<int64_t>(nextPage) !=
-                            static_cast<int64_t>(page) + static_cast<int64_t>(length))) {
-                        break;
-                    }
-                    ++length;
-                }
-            }
-            if (!zeroFill) {
                 const uint32_t pageRow = localPage * tiling_.summariesPerPage;
-                const uint32_t logicalRow = pageRow > firstOffset ? pageRow - firstOffset : 0U;
-                const uint32_t sourceInPageRow = localPage == 0U ? firstOffset : 0U;
+                const uint32_t logicalRow = Partial ?
+                    (pageRow > firstOffset ? pageRow - firstOffset : 0U) : pageRow;
+                const uint32_t sourceInPageRow = Partial && localPage == 0U ? firstOffset : 0U;
                 const uint32_t rowsRemaining = kCount - logicalRow;
                 const uint32_t runRows = MinValue(length * tiling_.summariesPerPage - sourceInPageRow,
                                                    rowsRemaining);
@@ -894,54 +805,12 @@ private:
     GlobalTensor<int32_t> blockTableGm_;
     GlobalTensor<int32_t> cuSeqLensGm_;
 };
-} // 命名空间 IndexerRegionScorePaged
 
-namespace IndexerRegionScorePaged {
-template <bool PARTIAL_PAGES, bool STRIDED = false>
+template <bool PARTIAL_PAGES, bool STRIDED = false, bool D128 = false>
 struct PagedCacheStrategyImpl {
     static constexpr bool IS_PAGED = true;
-    using Adapter = ScalarPagedKeyResidentBringup<PARTIAL_PAGES, false, STRIDED>;
-
-    __aicore__ static inline void InitAdapter(Adapter &adapter, GM_ADDR keySummary,
-        GM_ADDR blockTable, GM_ADDR cuSeqLens, const PagedTilingData *tiling, AscendC::TPipe *pipe)
-    {
-        adapter.Init(keySummary, blockTable, cuSeqLens, tiling, pipe);
-    }
-};
-
-} // 命名空间 IndexerRegionScorePaged
-
-namespace IndexerRegionScore::Block {
-template <bool PartialPages>
-struct StageImplementation<Stage::KeyCache, KeyCachePolicy<KeyCacheKind::Paged, PartialPages>> {
-    using Type = IndexerRegionScorePaged::PagedCacheStrategyImpl<PartialPages>;
-};
-} // namespace IndexerRegionScore::Block
-
-namespace IndexerRegionScorePaged {
-using StridedPagedCacheStrategy = PagedCacheStrategyImpl<true, true>;
-
-using PagedCacheStrategy = IndexerRegionScore::Block::StageType<
-    IndexerRegionScore::Block::Stage::KeyCache,
-    IndexerRegionScore::Block::KeyCachePolicy<IndexerRegionScore::Block::KeyCacheKind::Paged>>;
-using PartialPagedCacheStrategy = IndexerRegionScore::Block::StageType<
-    IndexerRegionScore::Block::Stage::KeyCache,
-    IndexerRegionScore::Block::KeyCachePolicy<IndexerRegionScore::Block::KeyCacheKind::Paged, true>>;
-
-} // 命名空间 IndexerRegionScorePaged
-
-// 版权所有 (c) 2026 华为技术有限公司，遵循 CANN 开源软件许可协议 2.0。
-
-
-// 本文件实现分页缓存的 Key 常驻 Scalar 元数据路径及 GM 到 L1 的 NZ 适配。
-namespace IndexerRegionScorePaged {
-using namespace AscendC;
-
-template <bool PARTIAL_PAGES, bool STRIDED = false>
-struct PagedD128KeyCacheStrategyImpl {
-    static constexpr bool IS_PAGED = true;
     using Adapter = ScalarPagedKeyResidentBringup<PARTIAL_PAGES, false, STRIDED,
-        false, kPagedKeyL1Slots, false, true>;
+        false, kPagedKeyL1Slots, false, D128>;
 
     __aicore__ static inline void InitAdapter(Adapter &adapter, GM_ADDR keySummary,
         GM_ADDR blockTable, GM_ADDR cuSeqLens, const PagedTilingData *tiling, AscendC::TPipe *pipe)
@@ -950,24 +819,13 @@ struct PagedD128KeyCacheStrategyImpl {
     }
 };
 
-} // 命名空间 IndexerRegionScorePaged
+using StridedPagedCacheStrategy = PagedCacheStrategyImpl<true, true>;
+using StridedPagedD128KeyCacheStrategy = PagedCacheStrategyImpl<true, true, true>;
 
-namespace IndexerRegionScore::Block {
-template <bool PartialPages>
-struct StageImplementation<Stage::KeyCache, KeyCachePolicy<KeyCacheKind::PagedD128, PartialPages>> {
-    using Type = IndexerRegionScorePaged::PagedD128KeyCacheStrategyImpl<PartialPages>;
-};
-} // namespace IndexerRegionScore::Block
-
-namespace IndexerRegionScorePaged {
-using StridedPagedD128KeyCacheStrategy = PagedD128KeyCacheStrategyImpl<true, true>;
-
-using PagedD128KeyCacheStrategy = IndexerRegionScore::Block::StageType<
-    IndexerRegionScore::Block::Stage::KeyCache,
-    IndexerRegionScore::Block::KeyCachePolicy<IndexerRegionScore::Block::KeyCacheKind::PagedD128>>;
-using PartialPagedD128KeyCacheStrategy = IndexerRegionScore::Block::StageType<
-    IndexerRegionScore::Block::Stage::KeyCache,
-    IndexerRegionScore::Block::KeyCachePolicy<IndexerRegionScore::Block::KeyCacheKind::PagedD128, true>>;
+using PagedCacheStrategy = PagedCacheStrategyImpl<false>;
+using PartialPagedCacheStrategy = PagedCacheStrategyImpl<true>;
+using PagedD128KeyCacheStrategy = PagedCacheStrategyImpl<false, false, true>;
+using PartialPagedD128KeyCacheStrategy = PagedCacheStrategyImpl<true, false, true>;
 
 } // 命名空间 IndexerRegionScorePaged
 

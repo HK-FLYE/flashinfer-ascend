@@ -1,6 +1,7 @@
 // Instantiated in each pipeline namespace with its original scheduler.
 // Keep the weighted device plan out of the grid specialization.
 
+#include <type_traits>
 #include "../../include/arch35/tiling_data_def.h"
 #include "contracts/common.hpp"
 #include "sync/subblock_barrier.hpp"
@@ -10,11 +11,6 @@ namespace IRS_SCORE_PIPELINE_NAMESPACE {
 #if IRS_SCORE_PIPELINE_WEIGHTED
 using namespace IndexerRegionScorePaged;
 #endif
-using namespace AscendC;
-
-} // 命名空间 IRS_SCORE_PIPELINE_NAMESPACE
-
-namespace IRS_SCORE_PIPELINE_NAMESPACE {
 using namespace AscendC;
 
 constexpr uint32_t PAGED_H = 4U;
@@ -68,6 +64,18 @@ __aicore__ inline uint32_t PagedAlignUp(uint32_t value, uint32_t alignment)
 }
 
 #if !IRS_SCORE_PIPELINE_WEIGHTED
+__aicore__ __attribute__((always_inline)) inline void ResetScorePipe(TPipe *pipe)
+{
+    pipe->Reset();
+    if ASCEND_IS_AIC {
+        // Reset preserves the original M_MTE1 permits but resets their allocation bookkeeping.
+        // Reserve IDs 0/1/2 again so the next stage cannot reuse them before Destroy.
+        (void)pipe->AllocEventID<HardEvent::M_MTE1>();
+        (void)pipe->AllocEventID<HardEvent::M_MTE1>();
+        (void)pipe->AllocEventID<HardEvent::M_MTE1>();
+    }
+}
+
 __aicore__ inline bool UseScoreGroupFusion(const PagedTilingData &tiling)
 {
     return tiling.groups != 0U && (tiling.groups % 4U) == 0U &&
@@ -75,12 +83,12 @@ __aicore__ inline bool UseScoreGroupFusion(const PagedTilingData &tiling)
            (tiling.headsPerGroup % 4U) == 0U;
 }
 
-__aicore__ inline uint32_t ScoreGroupTile(const PagedTilingData &tiling)
+__aicore__ inline uint32_t ScoreGroupTile(const PagedTilingData &tiling, bool allowTail = false)
 {
     const uint32_t heads = tiling.headsPerGroup;
     const uint32_t capacity = PagedMin(tiling.groups, PAGED_M_MAX / heads);
     for (uint32_t count = capacity; count > 0U; --count) {
-        if ((count * heads) % 16U == 0U && tiling.groups % count == 0U) {
+        if ((count * heads) % 16U == 0U && (allowTail || tiling.groups % count == 0U)) {
             return count;
         }
     }
@@ -97,7 +105,6 @@ __aicore__ inline PagedTilingData NormalizeContinuousTiling(
     sharedTiling.headsPerGroup = tilingData.headNum;
     sharedTiling.proxyDim = tilingData.headDim;
     sharedTiling.numRequests = tilingData.numRequests;
-    sharedTiling.pageCols = 0U;
     sharedTiling.summariesPerPage = 1U;
     sharedTiling.seqK = static_cast<uint32_t>(tilingData.seqK);
     const uint32_t groupTile = IndexerRegionScorePaged::ScoreGroupTile(sharedTiling);
@@ -112,7 +119,6 @@ __aicore__ inline PagedTilingData NormalizeContinuousTiling(
     sharedTiling.keyPagesPerMacro = PAGED_K_MACRO;
     sharedTiling.qShardCount = tilingData.qShardCount;
     sharedTiling.kShardCount = tilingData.kShardCount;
-    sharedTiling.numPhysicalPages = 0U;
     // 连续编码为 0=BF16、1=FP16、2=FP32；共享编码为 0=FP32、1=BF16、2=FP16。
     sharedTiling.weightDtype = tilingData.weightDtype == 2U
         ? 0U : tilingData.weightDtype + 1U;
@@ -121,9 +127,7 @@ __aicore__ inline PagedTilingData NormalizeContinuousTiling(
     sharedTiling.qStrideHead = tilingData.headDim;
     sharedTiling.weightStrideToken = tilingData.weightStrideT;
     sharedTiling.weightStrideGroup = tilingData.weightStrideG;
-    sharedTiling.cacheStridePage = 0U;
     sharedTiling.cacheStrideRegion = tilingData.headDim;
-    sharedTiling.blockTableStrideRequest = 0U;
     sharedTiling.outputStrideGroup = tilingData.outStrideG;
     sharedTiling.outputStrideToken = tilingData.outStrideT;
     sharedTiling.batchTokens = tilingData.batchTokens;
@@ -156,16 +160,14 @@ __aicore__ inline uint32_t ScoreQueryBand(const PagedTilingData &tiling)
 }
 #endif
 
-template <typename KeyAdapter, bool QUERY_RESIDENT, bool PAGED_CACHE>
+template <typename KeyAdapter, bool PAGED_CACHE>
 class KeyResidentCompute final {
-    using ComputePolicy = IndexerRegionScore::Block::ComputeStagePolicy<KeyAdapter, QUERY_RESIDENT>;
-    using MmadBlock = IndexerRegionScore::Block::StageType<IndexerRegionScore::Block::Stage::Mmad, ComputePolicy>;
-    using ReduceHeadBlock = IndexerRegionScore::Block::StageType<
-        IndexerRegionScore::Block::Stage::ReduceHead, ComputePolicy>;
+    using MmadBlock = IndexerRegionScorePaged::RegionScoreBlockMmad;
+    using ReduceHeadBlock = IndexerRegionScorePaged::RegionScoreBlockReduceHead;
 
-    friend struct NoMaskStrategy;
-    friend struct RightDownCausalMaskStrategy;
-    template <bool, bool>
+    template <bool>
+    friend struct ScoreMaskStrategy;
+    template <bool>
     friend struct RegionScoreRequestPolicy;
 public:
     __aicore__ inline void Init(GM_ADDR indexQ, GM_ADDR weights,
@@ -195,15 +197,16 @@ public:
     }
 
     template <bool CAUSAL>
-    __aicore__ inline void ConfigureDeviceSchedule(GM_ADDR cu, GM_ADDR kv, GM_ADDR plan)
+    __aicore__ inline void ConfigureDeviceSchedule(GM_ADDR cu, GM_ADDR kv, GM_ADDR plan,
+        const ScorePartition *prepared = nullptr)
     {
         scheduleCu_ = cu;
-        balanceQBand_ = UseGroupFused() ? GroupFusedQMacroTile() : QMacroTile();
+        balanceQBand_ = QMacroTile(UseGroupFused() ? GroupTile() : 1U);
         LocalTensor<int32_t> metadata;
         if ASCEND_IS_AIV {
             metadata = acc_.template ReinterpretCast<int32_t>();
         }
-        scorePartition_ = PrepareScorePartition<CAUSAL>(
+        scorePartition_ = prepared != nullptr ? *prepared : PrepareScorePartition<CAUSAL>(
             tiling_, cu, kv, plan, balanceQBand_, PairCore(), metadata);
 #endif
     }
@@ -278,7 +281,6 @@ private:
         weightUb_ = weightUbBuf_.Get<float>();
         weightInputBf16Ub_ = weightInputUbBuf_.Get<bfloat16_t>();
         weightInputFp16Ub_ = weightInputUbBuf_.Get<half>();
-        cuSeqLensUb_ = cuSeqLensUbBuf_.Get<int32_t>();
         visibleUb_ = visibleUbBuf_.Get<int32_t>();
         mte2ToVector_ = pipe_->AllocEventID<HardEvent::MTE2_V>();
         vectorToScalar_ = pipe_->AllocEventID<HardEvent::V_S>();
@@ -338,16 +340,20 @@ private:
         return IndexerRegionScorePaged::ScoreGroupTile(tiling_);
     }
 
-    __aicore__ inline uint32_t GroupFusedQMicroTile() const
+    __aicore__ inline uint32_t RequestGroupTile(uint32_t rows, uint32_t original) const
     {
-        return tiling_.qTile;
-    }
-
-    __aicore__ inline uint32_t GroupFusedQMacroTile() const
-    {
-        // LoadData 按 16 行单位定位第二个微块。
-        return (GroupFusedQMicroTile() * GroupTile() * Heads()) % 16U == 0U
-                   ? 2U * GroupFusedQMicroTile() : GroupFusedQMicroTile();
+        // Actual Q1 requests can use one wider M tile followed by an aligned tail.
+        const uint32_t wide = IndexerRegionScorePaged::ScoreGroupTile(tiling_, true);
+        const uint32_t groups = tiling_.groups, dim = QkInputDim(tiling_);
+        return PAGED_CACHE && sizeof(QkInputType) == 2U && tiling_.maskMode == 3U &&
+            requestSingleRow_ && rows == 1U && groups <= PAGED_Q_ROWS_MAX / Heads() &&
+            tiling_.qStrideHead == dim && tiling_.qStrideGroup == Heads() * dim &&
+            groups <= PAGED_WEIGHT_FP32_ELEMENTS / WeightFp32RowStride() &&
+            (tiling_.weightDtype == 0U ||
+                groups <= PAGED_WEIGHT_INPUT_BYTES / (WeightNativeRowStride() * sizeof(half))) &&
+            tiling_.weightStrideGroup >= Heads() && tiling_.weightStrideToken == groups * tiling_.weightStrideGroup &&
+            SparseIndexer::Common::CeilDiv(groups, wide) < SparseIndexer::Common::CeilDiv(groups, original)
+            ? wide : original;
     }
 
     __aicore__ inline uint32_t WeightFp32RowStride() const
@@ -365,9 +371,9 @@ private:
         return tiling_.qTile;
     }
 
-    __aicore__ inline uint32_t QMacroTile() const
+    __aicore__ inline uint32_t QMacroTile(uint32_t groups = 1U) const
     {
-        return (QMicroTile() * Heads()) % 16U == 0U
+        return (QMicroTile() * groups * Heads()) % 16U == 0U
                    ? 2U * QMicroTile()
                    : QMicroTile();
     }
@@ -383,14 +389,14 @@ private:
     }
 
     template <bool CAUSAL>
-    using RequestScheduler = SparseIndexer::Common::Block::BlockScheduler<RegionScoreRequestPolicy<CAUSAL, QUERY_RESIDENT>>;
+    using RequestScheduler = SparseIndexer::Common::Block::BlockScheduler<RegionScoreRequestPolicy<CAUSAL>>;
     using KeyMacroScheduler = SparseIndexer::Common::Block::BlockScheduler<RegionScoreKeyMacroPolicy>;
 
     template <bool CAUSAL>
     __aicore__ inline RequestScheduler<CAUSAL> MakeRequestScheduler() const
     {
 #if IRS_SCORE_PIPELINE_WEIGHTED
-        using Policy = RegionScoreRequestPolicy<CAUSAL, QUERY_RESIDENT>;
+        using Policy = RegionScoreRequestPolicy<CAUSAL>;
         auto state = Policy::Init(tiling_, PairCore());
         if (scorePartition_.weighted) {
             Policy::UseWeightedRange(state, scorePartition_);
@@ -399,35 +405,22 @@ private:
         }
         return RequestScheduler<CAUSAL>(state);
 #else
-        return RequestScheduler<CAUSAL>(RegionScoreRequestPolicy<CAUSAL, QUERY_RESIDENT>::Init(tiling_, PairCore()));
+        return RequestScheduler<CAUSAL>(RegionScoreRequestPolicy<CAUSAL>::Init(tiling_, PairCore()));
 #endif
     }
 
+    template <bool GROUP_FUSED = false>
     __aicore__ inline void GatherQueryToL1(uint32_t slot, uint32_t group,
-                                           uint32_t qStart, uint32_t qCount,
-                                           uint32_t qRowsAlign)
+        uint32_t qStart, uint32_t qCount, uint32_t qRowsAlign, uint32_t groupCount = 1U)
     {
         WaitFlag<HardEvent::MTE1_MTE2>(qFree_[slot]);
+        const uint32_t rowsPerToken = GROUP_FUSED ? groupCount * Heads() : Heads();
+        if constexpr (GROUP_FUSED) {
+            qRowsAlign = PagedAlignUp(qCount * rowsPerToken, kPagedNAlignment);
+        }
         // 将 Q 的每个连续 [H,D] 切片视为 ND 矩阵，组合为与连续缓存相同的 NZ 矩阵。
         const uint64_t sourceOffset = static_cast<uint64_t>(qStart) * tiling_.qStrideToken +
                                       static_cast<uint64_t>(group) * tiling_.qStrideGroup;
-        BlockKeyLoader<QkInputType>::CopyNdMatrices(
-            qL1_[slot], indexQGm_[sourceOffset], Heads(), QkInputDim(tiling_), qRowsAlign,
-            qCount, tiling_.qStrideToken, Heads() * kPagedInputC0);
-        SetFlag<HardEvent::MTE2_MTE1>(qReady_[slot]);
-    }
-
-    __aicore__ inline void GatherGroupFusedQueryToL1(
-        uint32_t slot, uint32_t groupStart, uint32_t groupCount,
-        uint32_t qStart, uint32_t qCount)
-    {
-        WaitFlag<HardEvent::MTE1_MTE2>(qFree_[slot]);
-        const uint32_t rowsPerToken = groupCount * Heads();
-        const uint32_t qRowsAlign =
-            PagedAlignUp(qCount * rowsPerToken, kPagedNAlignment);
-        const uint64_t sourceOffset =
-            static_cast<uint64_t>(qStart) * tiling_.qStrideToken +
-            static_cast<uint64_t>(groupStart) * tiling_.qStrideGroup;
         BlockKeyLoader<QkInputType>::CopyNdMatrices(
             qL1_[slot], indexQGm_[sourceOffset], rowsPerToken, QkInputDim(tiling_), qRowsAlign,
             qCount, tiling_.qStrideToken, rowsPerToken * kPagedInputC0);
@@ -438,13 +431,12 @@ private:
         uint32_t macro, uint32_t groupStart, uint32_t groupCount,
         uint32_t qBegin, uint32_t qEnd)
     {
-        const uint32_t qMacroTile = GroupFusedQMacroTile();
+        const uint32_t qMacroTile = QMacroTile(GroupTile());
         const uint32_t qStart = qBegin + macro * qMacroTile;
         const uint32_t qCount =
             PagedMin(qMacroTile, qEnd - qStart);
         const uint32_t slot = macro % PAGED_PIPE_SLOTS;
-        GatherGroupFusedQueryToL1(
-            slot, groupStart, groupCount, qStart, qCount);
+        GatherQueryToL1<true>(slot, groupStart, qStart, qCount, 0U, groupCount);
     }
 
     __aicore__ inline void GatherFlatQueryMacro(uint64_t flatQ,
@@ -460,6 +452,21 @@ private:
         GatherQueryToL1(slot, group, qStart, qCount, qRowsAlign);
     }
 
+    __aicore__ __attribute__((always_inline)) inline void LoadOperandToL0(
+        LocalTensor<QkInputType> destination, LocalTensor<QkInputType> source,
+        uint32_t firstRow, uint32_t alignedRows, uint32_t extent)
+    {
+        LoadData2DParamsV2 params;
+        params.mStartPosition = firstRow / 16U;
+        params.kStartPosition = 0U;
+        params.mStep = extent / 16U;
+        params.kStep = QkInputDim(tiling_) / kPagedInputC0;
+        params.srcStride = alignedRows / 16U;
+        params.dstStride = extent / 16U;
+        params.ifTranspose = false;
+        LoadData(destination, source, params);
+    }
+
     __aicore__ inline void LoadOperandsToL0(LocalTensor<QkInputType> keyL1,
                                              uint32_t qRowsAlign, uint32_t kRowsAlign,
                                              uint32_t qRowStart, uint32_t kRowStart,
@@ -468,25 +475,10 @@ private:
     {
         WaitFlag<HardEvent::M_MTE1>(mToMte1_[resultSlot % PAGED_OPERAND_SLOTS]);
 
-        LoadData2DParamsV2 qParams;
-        qParams.mStartPosition = qRowStart / 16U;
-        qParams.kStartPosition = 0U;
-        qParams.mStep = mAlign / 16U;
-        qParams.kStep = QkInputDim(tiling_) / kPagedInputC0;
-        qParams.srcStride = qRowsAlign / 16U;
-        qParams.dstStride = mAlign / 16U;
-        qParams.ifTranspose = false;
-        LoadData(qL0_[(resultSlot % PAGED_OPERAND_SLOTS) * PAGED_M_MAX * PAGED_D], qL1_[querySlot], qParams);
-
-        LoadData2DParamsV2 kParams;
-        kParams.mStartPosition = kRowStart / 16U;
-        kParams.kStartPosition = 0U;
-        kParams.mStep = nAlign / 16U;
-        kParams.kStep = QkInputDim(tiling_) / kPagedInputC0;
-        kParams.srcStride = kRowsAlign / 16U;
-        kParams.dstStride = nAlign / 16U;
-        kParams.ifTranspose = false;
-        LoadData(kL0_[(resultSlot % PAGED_OPERAND_SLOTS) * PAGED_NR * PAGED_D], keyL1, kParams);
+        LoadOperandToL0(qL0_[(resultSlot % PAGED_OPERAND_SLOTS) * PAGED_M_MAX * PAGED_D],
+            qL1_[querySlot], qRowStart, qRowsAlign, mAlign);
+        LoadOperandToL0(kL0_[(resultSlot % PAGED_OPERAND_SLOTS) * PAGED_NR * PAGED_D],
+            keyL1, kRowStart, kRowsAlign, nAlign);
 
         SetFlag<HardEvent::MTE1_M>(mte1ToM_);
         WaitFlag<HardEvent::MTE1_M>(mte1ToM_);
@@ -545,14 +537,6 @@ private:
             completed > tiling_.seqK ? tiling_.seqK : completed);
     }
 
-    __aicore__ inline int32_t GetMaxVisibleLength(uint32_t request,
-                                                   uint32_t requestBegin,
-                                                   uint32_t qStart,
-                                                   uint32_t qCount) const
-    {
-        return VisibleRegions(request, requestBegin, qStart + qCount - 1U);
-    }
-
     __aicore__ inline void PrepareNextKeyMacro(
         uint32_t request, uint32_t kStart, uint32_t coreKEnd,
         uint32_t keyMacroIndex, bool &nextKeyPrepared)
@@ -573,7 +557,7 @@ private:
     template <bool CAUSAL, bool GROUP_FUSED>
     __aicore__ inline void ComputeCubeQueryMicro(
         LocalTensor<QkInputType> keyL1, uint32_t qRowsAlign, uint32_t kRowsAlign,
-        uint32_t qMicro, uint32_t rowsPerToken, uint32_t qCount, uint32_t qMicroTile,
+        uint32_t qRowStart, uint32_t qCount, uint32_t qMicroTile,
         uint32_t groupCount, uint32_t queryOrdinal, uint32_t request,
         uint32_t kStart, uint32_t kMacroCount, uint32_t querySlot, int32_t maxVisible,
         uint32_t &streamLoop, bool &nextKeyPrepared, uint32_t coreKEnd, uint32_t keyMacroIndex)
@@ -591,7 +575,7 @@ private:
             }
             ComputeOneTile(
                 keyL1, qRowsAlign, kRowsAlign,
-                qMicro * rowsPerToken, kMicro,
+                qRowStart, kMicro,
                 qCount * groupCount, kMicroCount,
                 resultSlot, querySlot, fullyMasked, groupCount, queryOrdinal);
             ++streamLoop;
@@ -616,11 +600,11 @@ private:
             int32_t maxVisible = 0;
             if constexpr (CAUSAL) {
                 if (GROUP_FUSED || qMicroCount == qMicroTile) {
-                    maxVisible = GetMaxVisibleLength(request, requestQBegin, qStart + qMicro, qMicroCount);
+                    maxVisible = VisibleRegions(request, requestQBegin, qStart + qMicro + qMicroCount - 1U);
                 }
             }
-            ComputeCubeQueryMicro<CAUSAL, GROUP_FUSED>(keyL1, qRowsAlign, kRowsAlign, qMicro,
-                                rowsPerToken, qMicroCount, qMicroTile, groupCount, qStart + qMicro, request, kStart, kMacroCount,
+            ComputeCubeQueryMicro<CAUSAL, GROUP_FUSED>(keyL1, qRowsAlign, kRowsAlign, qMicro * rowsPerToken,
+                                qMicroCount, qMicroTile, groupCount, qStart + qMicro, request, kStart, kMacroCount,
                                 querySlot, maxVisible, streamLoop, nextKeyPrepared,
                                 coreKEnd, keyMacroIndex);
         }
@@ -631,7 +615,7 @@ private:
         LocalTensor<QkInputType> keyL1, uint32_t kRowsAlign, uint64_t flatQueryMacros,
         uint32_t queryMacrosPerGroup, uint32_t qBegin, uint32_t qEnd, uint32_t request,
         uint32_t requestQBegin, uint32_t kStart, uint32_t kMacroCount, uint32_t coreKEnd,
-        uint32_t keyMacroIndex, uint32_t &streamLoop, bool &nextKeyPrepared, bool residentQueries)
+        uint32_t keyMacroIndex, uint32_t &streamLoop, bool &nextKeyPrepared)
     {
         for (uint64_t flatQ = 0U; flatQ < flatQueryMacros; ++flatQ) {
             const uint32_t queryInGroup =
@@ -641,20 +625,15 @@ private:
             const uint32_t querySlot =
                 static_cast<uint32_t>(flatQ % PAGED_PIPE_SLOTS);
             const uint32_t qRowsAlign = PagedAlignUp(qMacroCount * Heads(), 16U);
-            if (!residentQueries) {
-                WaitFlag<HardEvent::MTE2_MTE1>(qReady_[querySlot]);
-            }
-
-            if (!residentQueries && flatQ + 1U < flatQueryMacros) {
+            WaitFlag<HardEvent::MTE2_MTE1>(qReady_[querySlot]);
+            if (flatQ + 1U < flatQueryMacros) {
                 GatherFlatQueryMacro(flatQ + 1U, queryMacrosPerGroup, qBegin, qEnd);
             }
             ComputeCubeQueryMacro<CAUSAL, false>(keyL1, qRowsAlign, kRowsAlign, qMacroCount,
                 QMicroTile(), 1U, Heads(), request, requestQBegin, qStart, kStart, kMacroCount,
                 querySlot, streamLoop, nextKeyPrepared, coreKEnd, keyMacroIndex);
             // 当前宏块全部 LoadData 完成后，生产者才可复用 Q 槽。
-            if (!residentQueries) {
-                SetFlag<HardEvent::MTE1_MTE2>(qFree_[querySlot]);
-            }
+            SetFlag<HardEvent::MTE1_MTE2>(qFree_[querySlot]);
         }
     }
 
@@ -699,15 +678,33 @@ private:
         uint32_t kMacroCount, uint32_t &streamLoop, bool &nextKeyPrepared,
         uint32_t coreKEnd, uint32_t keyMacroIndex)
     {
+        const bool packedQuery = PAGED_CACHE && CAUSAL && qEnd - qBegin == 1U &&
+            tiling_.groups > groupTile && tiling_.groups <= PAGED_Q_ROWS_MAX / Heads() &&
+            (groupTile * Heads()) % kPagedNAlignment == 0U &&
+            tiling_.qStrideHead == QkInputDim(tiling_) && tiling_.qStrideGroup == Heads() * QkInputDim(tiling_);
+        if (packedQuery) {
+            // This Q copy is consumed and released within the current K macro.
+            GatherQueryToL1<true>(0U, 0U, qBegin, 1U, 0U, tiling_.groups);
+            WaitFlag<HardEvent::MTE2_MTE1>(qReady_[0U]);
+            for (uint32_t groupStart = 0U; groupStart < tiling_.groups; groupStart += groupTile) {
+                ComputeCubeQueryMicro<CAUSAL, true>(
+                    keyL1, PagedAlignUp(tiling_.groups * Heads(), kPagedNAlignment), kRowsAlign,
+                    groupStart * Heads(), 1U, qMicroTile, PagedMin(groupTile, tiling_.groups - groupStart),
+                    qBegin, request, kStart, kMacroCount, 0U,
+                    VisibleRegions(request, requestQBegin, qBegin),
+                    streamLoop, nextKeyPrepared, coreKEnd, keyMacroIndex);
+            }
+            SetFlag<HardEvent::MTE1_MTE2>(qFree_[0U]);
+            return;
+        }
         for (uint32_t groupStart = 0U;
              groupStart < tiling_.groups; groupStart += groupTile) {
             const uint32_t groupCount =
                 PagedMin(groupTile, tiling_.groups - groupStart);
-            const uint32_t rowsPerToken = groupCount * Heads();
             GatherGroupFusedQueryMacro(
                 0U, groupStart, groupCount, qBegin, qEnd);
             ConsumeGroupFusedQueries<CAUSAL>(keyL1, kRowsAlign, queryMacroCount, qMacroTile,
-                                    qMicroTile, groupStart, groupCount, rowsPerToken, qBegin, qEnd,
+                                    qMicroTile, groupStart, groupCount, groupCount * Heads(), qBegin, qEnd,
                                     request, requestQBegin, kStart, kMacroCount, streamLoop,
                                     nextKeyPrepared, coreKEnd, keyMacroIndex);
         }
@@ -721,20 +718,6 @@ private:
     {
         const uint64_t flatQueryMacros = GROUP_FUSED ? 0U :
             static_cast<uint64_t>(tiling_.groups) * queryMacrosPerGroup;
-        // Short native16 Q ranges fit the existing two slots. Reuse them when
-        // more than one K macro consumes the range, without changing its owner.
-        const bool reuseNative16 = !GROUP_FUSED && sizeof(QkInputType) == 2U &&
-            tiling_.proxyDim == PAGED_D && Heads() == PAGED_H && tiling_.groups == 1U &&
-            tiling_.totalTokens <= static_cast<uint64_t>(tiling_.numRequests) * PAGED_MQ_MAX &&
-            coreKEnd - coreKBegin > PAGED_K_MACRO;
-        const bool residentQueries = !GROUP_FUSED && (QUERY_RESIDENT || reuseNative16) &&
-            flatQueryMacros <= PAGED_PIPE_SLOTS && coreKBegin < coreKEnd;
-        if (residentQueries) {
-            for (uint64_t flatQ = 0U; flatQ < flatQueryMacros; ++flatQ) {
-                GatherFlatQueryMacro(flatQ, queryMacrosPerGroup, qBegin, qEnd);
-                WaitFlag<HardEvent::MTE2_MTE1>(qReady_[static_cast<uint32_t>(flatQ)]);
-            }
-        }
         KeyMacroScheduler scheduler({coreKBegin, coreKEnd, firstKeyMacroIndex});
         KeyMacroScheduler::Coord macro;
         while (scheduler.Next(macro)) {
@@ -750,20 +733,13 @@ private:
                     qMicroTile, qMacroTile, qBegin, qEnd, request, requestQBegin,
                     kStart, kMacroCount, streamLoop, nextKeyPrepared, coreKEnd, keyMacroIndex);
             } else {
-                if (!residentQueries) {
-                    GatherFlatQueryMacro(0U, queryMacrosPerGroup, qBegin, qEnd);
-                }
+                GatherFlatQueryMacro(0U, queryMacrosPerGroup, qBegin, qEnd);
                 ConsumeCubeKeyMacro<CAUSAL>(keyL1, kRowsAlign, flatQueryMacros, queryMacrosPerGroup,
                     qBegin, qEnd, request, requestQBegin, kStart, kMacroCount,
-                    coreKEnd, keyMacroIndex, streamLoop, nextKeyPrepared, residentQueries);
+                    coreKEnd, keyMacroIndex, streamLoop, nextKeyPrepared);
             }
             // 当前 K 宏块须驻留至请求中所有组和 Q 宏块消费完成。
             keyAdapter_->ReleaseKeyMacroSlot(keySlot);
-        }
-        if (residentQueries) {
-            for (uint32_t slot = 0U; slot < static_cast<uint32_t>(flatQueryMacros); ++slot) {
-                SetFlag<HardEvent::MTE1_MTE2>(qFree_[slot]);
-            }
         }
     }
 
@@ -772,12 +748,13 @@ private:
     {
         uint32_t streamLoop = 0U;
         const uint32_t groupTile = GROUP_FUSED ? GroupTile() : 1U;
-        const uint32_t qMicroTile = GROUP_FUSED ? GroupFusedQMicroTile() : QMicroTile();
-        const uint32_t qMacroTile = GROUP_FUSED ? GroupFusedQMacroTile() : QMacroTile();
+        const uint32_t qMicroTile = QMicroTile();
+        const uint32_t qMacroTile = QMacroTile(GROUP_FUSED ? groupTile : 1U);
         auto scheduler = MakeRequestScheduler<CAUSAL>();
         typename RequestScheduler<CAUSAL>::Coord work;
         while (scheduler.Next(work, *this)) {
             const auto [request, requestQBegin, qBegin, qEnd, requestKBegin, requestKEnd] = work;
+            const uint32_t requestGroupTile = GROUP_FUSED ? RequestGroupTile(qEnd - qBegin, groupTile) : 1U;
             const uint32_t queryMacrosPerGroup = (qEnd - qBegin + qMacroTile - 1U) / qMacroTile;
             if (queryMacrosPerGroup == 0U || (!GROUP_FUSED && tiling_.groups == 0U)) {
                 continue;
@@ -788,13 +765,13 @@ private:
             keyAdapter_->PrepareKeyMacroToL1(request, requestKBegin, kCount,
                 firstKeyMacroIndex % kPagedKeyL1Slots, PagedAlignUp(kCount, kPagedNAlignment));
             ProcessCubeRequestKeys<CAUSAL, GROUP_FUSED>(request, requestQBegin, qBegin, qEnd,
-                queryMacrosPerGroup, groupTile, qMicroTile, qMacroTile,
+                queryMacrosPerGroup, requestGroupTile, qMicroTile, qMacroTile,
                 requestKBegin, requestKEnd, firstKeyMacroIndex, streamLoop);
         }
 
         // Consume the final free generation from both Vectors, including unused slots.
         for (uint32_t slot = 0U; slot < PAGED_PIPE_SLOTS; ++slot) {
-            RegionScoreSyncPolicy::AicFinalWait(slot);
+            RegionScoreSyncPolicy::AicWaitCubeReady(slot);
         }
         CrossCoreSetFlag<PAGED_SYNC_MODE, PIPE_FIX>(PAGED_WORK_DRAINED_EVENT);
         CrossCoreSetFlag<PAGED_SYNC_MODE, PIPE_FIX>(PAGED_WORK_DRAINED_EVENT + PAGED_AIV1_EVENT_OFFSET);
@@ -807,6 +784,7 @@ private:
         if (!keyAdapter_->GetRequestTokenSpan(request, begin, end)) {
             return false;
         }
+        requestSingleRow_ = end - begin == 1U;
         if constexpr (CAUSAL) {
             requestFirstPosition_ = RequestFirstTokenPosition(
                 actualKvLengthsGm_.GetValue(request), begin, end);
@@ -894,6 +872,12 @@ private:
         }
     }
 
+    __aicore__ inline void DrainWeightReads()
+    {
+        SetFlag<HardEvent::V_MTE2>(vectorToMte2_);
+        WaitFlag<HardEvent::V_MTE2>(vectorToMte2_);
+    }
+
     __aicore__ inline void LoadVisibleLengths(uint32_t request,
                                                uint32_t requestBegin,
                                                uint32_t qStart,
@@ -953,7 +937,7 @@ private:
     template <bool CAUSAL>
     __aicore__ inline void ReduceVariableTile(
         LocalTensor<float> accSlot, LocalTensor<float> mmSlot,
-        uint32_t rows, uint32_t cols, uint32_t firstColumn)
+        uint32_t rows, uint32_t cols, uint32_t firstColumn, uint32_t weightOffset = 0U)
     {
         const int32_t tileBegin = static_cast<int32_t>(firstColumn);
         if constexpr (CAUSAL) {
@@ -967,7 +951,7 @@ private:
                 SetFlag<HardEvent::S_V>(scalarToVector_);
                 WaitFlag<HardEvent::S_V>(scalarToVector_);
                 IndexerRegionScoreVector::WeightedReduceTileVF<true>(
-                    accSlot, mmSlot, weightUb_, visibleUb_, rows, Heads(),
+                    accSlot, mmSlot, weightUb_[weightOffset], visibleUb_, rows, Heads(),
                     WeightFp32RowStride(), cols, tileBegin);
                 SetFlag<HardEvent::V_S>(vectorToScalar_);
                 WaitFlag<HardEvent::V_S>(vectorToScalar_);
@@ -975,31 +959,45 @@ private:
             }
         }
         IndexerRegionScoreVector::WeightedReduceTileVF<false>(
-            accSlot, mmSlot, weightUb_, visibleUb_, rows, Heads(),
+            accSlot, mmSlot, weightUb_[weightOffset], visibleUb_, rows, Heads(),
             WeightFp32RowStride(), cols, tileBegin);
     }
 
-    template <bool CAUSAL>
+    template <bool GROUP_FUSED>
+    __aicore__ __attribute__((always_inline)) inline void StoreTileRows(
+        uint32_t group, uint32_t qStart, uint32_t groupCount,
+        uint32_t firstRow, uint32_t rows, uint32_t kStart, uint32_t kCount,
+        LocalTensor<float> source)
+    {
+        if constexpr (GROUP_FUSED) {
+            StoreGroupFusedRows(qStart, group, groupCount, firstRow, rows,
+                kStart, kCount, PAGED_NR, source);
+        } else {
+            StoreRows(group, qStart + firstRow, kStart, kCount, rows, PAGED_NR, source);
+        }
+    }
+
+    template <bool CAUSAL, bool GROUP_FUSED = false>
     __aicore__ inline void StoreVariableTile(
-        uint32_t group, uint32_t qStart, uint32_t localQStart, uint32_t localQCount,
-        uint32_t kStart, uint32_t kCount, LocalTensor<float> mmSlot)
+        uint32_t group, uint32_t qStart, uint32_t firstRow, uint32_t rows,
+        uint32_t kStart, uint32_t kCount, LocalTensor<float> mmSlot,
+        uint32_t groupCount = 1U, uint32_t weightOffset = 0U)
     {
         const uint32_t storeSlot = AcquireOutputStore();
         LocalTensor<float> accSlot = acc_[storeSlot * PAGED_OUTPUT_SLOT_ELEMENTS];
-        ReduceVariableTile<CAUSAL>(accSlot, mmSlot, localQCount, kCount, kStart);
-        StoreRows(group, qStart + localQStart, kStart, kCount,
-                  localQCount, PAGED_NR, accSlot);
+        ReduceVariableTile<CAUSAL>(accSlot, mmSlot, rows, kCount, kStart, weightOffset);
+        StoreTileRows<GROUP_FUSED>(group, qStart, groupCount, firstRow, rows, kStart, kCount, accSlot);
         CommitOutputStore(storeSlot);
     }
 
     __aicore__ inline void ReduceFullRows(
         const LocalTensor<float> &accSlot,
-        const LocalTensor<float> &mmSlot)
+        const LocalTensor<float> &mmSlot, uint32_t weightOffset = 0U)
     {
         // 单次 VF 对 16 行 H4 权重归约两个 64 列片段，搬运和事件由外层处理。
         IndexerRegionScoreVector::WeightedReduceH4RowsVF<
             2U, PAGED_H4_WEIGHT_ROW_STRIDE>(
-            accSlot, mmSlot, weightUb_, 0U, PAGED_NR, PAGED_NR);
+            accSlot, mmSlot, weightUb_, weightOffset, PAGED_NR, PAGED_NR);
     }
 
     __aicore__ inline void PostprocessNoMaskTile(
@@ -1054,20 +1052,6 @@ private:
         }
     }
 
-    template <bool CAUSAL>
-    __aicore__ inline void StoreGroupFusedVariableTile(
-        uint32_t qStart, uint32_t groupStart, uint32_t groupCount,
-        uint32_t localScoreStart, uint32_t localScoreCount,
-        uint32_t kStart, uint32_t kCount, LocalTensor<float> mmSlot)
-    {
-        const uint32_t storeSlot = AcquireOutputStore();
-        LocalTensor<float> accSlot = acc_[storeSlot * PAGED_OUTPUT_SLOT_ELEMENTS];
-        ReduceVariableTile<CAUSAL>(accSlot, mmSlot, localScoreCount, kCount, kStart);
-        StoreGroupFusedRows(qStart, groupStart, groupCount, localScoreStart, localScoreCount,
-                           kStart, kCount, PAGED_NR, accSlot);
-        CommitOutputStore(storeSlot);
-    }
-
     __aicore__ inline void PostprocessGroupFusedNoMaskTile(
         uint32_t qStart, uint32_t qCount,
         uint32_t groupStart, uint32_t groupCount, uint32_t kStart,
@@ -1113,48 +1097,14 @@ private:
             }
         }
 
-        StoreGroupFusedVariableTile<false>(qStart, groupStart, groupCount,
-                                           localScoreStart, localScoreCount, kStart, kCount, mmSlot);
-    }
-
-    __aicore__ inline void StoreGroupFusedCausalFullTile(
-        uint32_t qStart, uint32_t groupStart, uint32_t groupCount,
-        uint32_t localScoreStart, uint32_t localScoreCount,
-        uint32_t kStart, uint32_t kCount, LocalTensor<float> mmSlot)
-    {
-        int32_t minVisible = visibleUb_.GetValue(0U);
-        int32_t maxVisible = minVisible;
-        for (uint32_t row = 1U; row < localScoreCount; ++row) {
-            const int32_t visible = visibleUb_.GetValue(row);
-            minVisible = visible < minVisible ? visible : minVisible;
-            maxVisible = visible > maxVisible ? visible : maxVisible;
-        }
-        const int32_t tileBegin = static_cast<int32_t>(kStart);
-        const int32_t tileEnd = static_cast<int32_t>(kStart + kCount);
-        const bool fullyVisible = tileEnd <= minVisible;
-        const bool fullyMasked = tileBegin >= maxVisible;
-        const uint32_t storeSlot = AcquireOutputStore();
-        LocalTensor<float> accSlot =
-            acc_[storeSlot * PAGED_OUTPUT_SLOT_ELEMENTS];
-        if (fullyMasked) {
-            Duplicate(
-                accSlot.ReinterpretCast<uint32_t>(),
-                IndexerRegionScoreVector::H4_NEG_INF_BITS,
-                localScoreCount * PAGED_NR);
-        }
-        ReduceCausalFullTile(accSlot, mmSlot, tileBegin,
-                             fullyVisible, fullyMasked);
-        StoreGroupFusedRows(
-            qStart, groupStart, groupCount,
-            localScoreStart, localScoreCount,
-            kStart, kCount, PAGED_NR, accSlot);
-        CommitOutputStore(storeSlot);
+        StoreVariableTile<false, true>(groupStart, qStart, localScoreStart, localScoreCount,
+            kStart, kCount, mmSlot, groupCount);
     }
 
     __aicore__ inline void PostprocessGroupFusedCausalTile(
         uint32_t qStart, uint32_t qCount,
         uint32_t groupStart, uint32_t groupCount, uint32_t kStart,
-        uint32_t kCount, uint32_t resultSlot)
+        uint32_t kCount, uint32_t resultSlot, uint32_t weightOffset)
     {
         const uint32_t scoreRowCount = qCount * groupCount;
         uint32_t localScoreStart = 0U;
@@ -1171,21 +1121,20 @@ private:
         // 完整 H4 tile 统一判断可见性，减少逐行分支并复用批量 VF 归约。
         if (Heads() == PAGED_H && kCount == PAGED_NR &&
             localScoreCount == PAGED_QUERIES_PER_AIV_MAX) {
-            StoreGroupFusedCausalFullTile(qStart, groupStart, groupCount,
-                                          localScoreStart, localScoreCount,
-                                          kStart, kCount, mmSlot);
+            StoreCausalFullTile<true>(groupStart, qStart, localScoreStart, localScoreCount,
+                kStart, kCount, resultSlot, mmSlot, groupCount, weightOffset);
             return;
         }
-        StoreGroupFusedVariableTile<true>(qStart, groupStart, groupCount,
-                                          localScoreStart, localScoreCount, kStart, kCount, mmSlot);
+        StoreVariableTile<true, true>(groupStart, qStart, localScoreStart, localScoreCount,
+            kStart, kCount, mmSlot, groupCount, weightOffset);
     }
 
     __aicore__ inline void ReduceCausalFullTile(
         LocalTensor<float> accSlot, LocalTensor<float> mmSlot,
-        int32_t tileBegin, bool fullyVisible, bool fullyMasked)
+        int32_t tileBegin, bool fullyVisible, bool fullyMasked, uint32_t weightOffset = 0U)
     {
         if (fullyVisible) {
-            ReduceFullRows(accSlot, mmSlot);
+            ReduceFullRows(accSlot, mmSlot, weightOffset);
             return;
         }
         if (fullyMasked) {
@@ -1195,20 +1144,22 @@ private:
         WaitFlag<HardEvent::S_V>(scalarToVector_);
         IndexerRegionScoreVector::WeightedReduceH4MaskedRowsVF<
             2U, PAGED_H4_WEIGHT_ROW_STRIDE>(
-            accSlot, mmSlot, weightUb_, 0U, PAGED_NR, PAGED_NR,
+            accSlot, mmSlot, weightUb_, weightOffset, PAGED_NR, PAGED_NR,
             visibleUb_, tileBegin);
         // Scalar may replace visible lengths for the next Q macro only after the VF reads them.
         SetFlag<HardEvent::V_S>(vectorToScalar_);
         WaitFlag<HardEvent::V_S>(vectorToScalar_);
     }
 
+    template <bool GROUP_FUSED = false>
     __aicore__ inline void StoreCausalFullTile(
-        uint32_t group, uint32_t qStart, uint32_t localQStart, uint32_t localQCount,
-        uint32_t kStart, uint32_t kCount, uint32_t resultSlot, LocalTensor<float> mmSlot)
+        uint32_t group, uint32_t qStart, uint32_t firstRow, uint32_t rows,
+        uint32_t kStart, uint32_t kCount, uint32_t resultSlot, LocalTensor<float> mmSlot,
+        uint32_t groupCount = 1U, uint32_t weightOffset = 0U)
     {
         int32_t minVisible = visibleUb_.GetValue(0U);
         int32_t maxVisible = minVisible;
-        for (uint32_t row = 1U; row < localQCount; ++row) {
+        for (uint32_t row = 1U; row < rows; ++row) {
             const int32_t visible = visibleUb_.GetValue(row);
             minVisible = visible < minVisible ? visible : minVisible;
             maxVisible = visible > maxVisible ? visible : maxVisible;
@@ -1221,14 +1172,13 @@ private:
         LocalTensor<float> accSlot = acc_[storeSlot * PAGED_OUTPUT_SLOT_ELEMENTS];
         if (fullyMasked) {
             Duplicate(accSlot.ReinterpretCast<uint32_t>(),
-                      IndexerRegionScoreVector::H4_NEG_INF_BITS,
-                      localQCount * PAGED_NR);
+                      IndexerRegionScoreVector::H4_NEG_INF_BITS, rows * PAGED_NR);
         }
-        RegionScoreSyncPolicy::AivWaitCubeDone(resultSlot);
-        ReduceCausalFullTile(accSlot, mmSlot, tileBegin,
-                             fullyVisible, fullyMasked);
-        StoreRows(group, qStart + localQStart, kStart, kCount,
-                  localQCount, PAGED_NR, accSlot);
+        if constexpr (!GROUP_FUSED) {
+            RegionScoreSyncPolicy::AivWaitCubeDone(resultSlot);
+        }
+        ReduceCausalFullTile(accSlot, mmSlot, tileBegin, fullyVisible, fullyMasked, weightOffset);
+        StoreTileRows<GROUP_FUSED>(group, qStart, groupCount, firstRow, rows, kStart, kCount, accSlot);
         CommitOutputStore(storeSlot);
     }
 
@@ -1267,14 +1217,14 @@ private:
     template <bool CAUSAL, bool GROUP_FUSED>
     __aicore__ inline void ConsumeVectorResult(
         uint32_t group, uint32_t groupCount, uint32_t qStart, uint32_t qCount,
-        uint32_t kStart, uint32_t kCount, uint32_t &streamLoop)
+        uint32_t kStart, uint32_t kCount, uint32_t &streamLoop, uint32_t weightOffset)
     {
         const uint32_t slot = streamLoop % PAGED_PIPE_SLOTS;
         if constexpr (!CAUSAL) {
             RegionScoreSyncPolicy::AivWaitCubeDone(slot);
         }
         if constexpr (GROUP_FUSED && CAUSAL) {
-            PostprocessGroupFusedCausalTile(qStart, qCount, group, groupCount, kStart, kCount, slot);
+            PostprocessGroupFusedCausalTile(qStart, qCount, group, groupCount, kStart, kCount, slot, weightOffset);
         } else if constexpr (GROUP_FUSED) {
             PostprocessGroupFusedNoMaskTile(qStart, qCount, group, groupCount, kStart, kCount, slot);
         } else if constexpr (CAUSAL) {
@@ -1291,7 +1241,7 @@ private:
     __aicore__ inline void ProcessVectorQueryMacro(
         uint32_t request, uint32_t requestQBegin, uint32_t group, uint32_t groupCount,
         uint32_t qStart, uint32_t qMacroCount, uint32_t qMicroTile,
-        uint32_t kStart, uint32_t kMacroCount, uint32_t &streamLoop)
+        uint32_t kStart, uint32_t kMacroCount, uint32_t &streamLoop, bool macroWeights)
     {
         for (uint32_t qMicro = 0U; qMicro < qMacroCount; qMicro += qMicroTile) {
             const uint32_t qCount = PagedMin(qMicroTile, qMacroCount - qMicro);
@@ -1299,7 +1249,8 @@ private:
             uint32_t localCount = 0U;
             const uint32_t firstQ = qStart + qMicro;
             GetLocalQueryRange(qCount * groupCount, localStart, localCount, groupCount, firstQ);
-            if (localCount != 0U) {
+            const bool loadWeights = localCount != 0U && !macroWeights;
+            if (loadWeights) {
                 if constexpr (GROUP_FUSED) {
                     LoadGroupFusedWeights(firstQ, group, groupCount, localStart, localCount);
                     if constexpr (CAUSAL) {
@@ -1316,12 +1267,12 @@ private:
             for (uint32_t kMicro = 0U; kMicro < kMacroCount; kMicro += PAGED_NR) {
                 const uint32_t kCount = PagedMin(PAGED_NR, kMacroCount - kMicro);
                 ConsumeVectorResult<CAUSAL, GROUP_FUSED>(
-                    group, groupCount, firstQ, qCount, kStart + kMicro, kCount, streamLoop);
+                    group, groupCount, firstQ, qCount, kStart + kMicro, kCount, streamLoop,
+                    macroWeights ? group * WeightFp32RowStride() : 0U);
             }
             // The single weight buffer is reusable only after its last VF read.
-            if (localCount != 0U) {
-                SetFlag<HardEvent::V_MTE2>(vectorToMte2_);
-                WaitFlag<HardEvent::V_MTE2>(vectorToMte2_);
+            if (loadWeights) {
+                DrainWeightReads();
             }
         }
     }
@@ -1335,22 +1286,40 @@ private:
 
         uint32_t streamLoop = 0U;
         const uint32_t groupTile = GROUP_FUSED ? GroupTile() : 1U;
-        const uint32_t qMicroTile = GROUP_FUSED ? GroupFusedQMicroTile() : QMicroTile();
-        const uint32_t qMacroTile = GROUP_FUSED ? GroupFusedQMacroTile() : QMacroTile();
+        const uint32_t qMicroTile = QMicroTile();
+        const uint32_t qMacroTile = QMacroTile(GROUP_FUSED ? groupTile : 1U);
         auto scheduler = MakeRequestScheduler<CAUSAL>();
         typename RequestScheduler<CAUSAL>::Coord work;
         while (scheduler.Next(work, *this)) {
             const auto [request, requestQBegin, qBegin, qEnd, requestKBegin, requestKEnd] = work;
+            const uint32_t requestGroupTile = GROUP_FUSED ? RequestGroupTile(qEnd - qBegin, groupTile) : 1U;
             KeyMacroScheduler macroScheduler({requestKBegin, requestKEnd, requestKBegin / PAGED_K_MACRO});
             KeyMacroScheduler::Coord macro;
             while (macroScheduler.Next(macro)) {
-                for (uint32_t group = 0U; group < tiling_.groups; group += groupTile) {
-                    const uint32_t groupCount = GROUP_FUSED ? PagedMin(groupTile, tiling_.groups - group) : 1U;
+                // Repack Q1 weights for this K macro, then release them before the next one.
+                const bool macroWeights = GROUP_FUSED && PAGED_CACHE && CAUSAL &&
+                    qEnd - qBegin == 1U && tiling_.groups > requestGroupTile &&
+                    GetSubBlockIdx() == (qBegin & 1U) &&
+                    tiling_.groups <= PAGED_WEIGHT_FP32_ELEMENTS / WeightFp32RowStride() &&
+                    (tiling_.weightDtype == 0U || tiling_.groups <=
+                        PAGED_WEIGHT_INPUT_BYTES / (WeightNativeRowStride() * sizeof(half))) &&
+                    tiling_.weightStrideGroup >= Heads() &&
+                    tiling_.weightStrideToken == tiling_.groups * tiling_.weightStrideGroup;
+                if (macroWeights) {
+                    LoadGroupFusedWeights(qBegin, 0U, tiling_.groups, 0U, tiling_.groups);
+                    LoadGroupFusedVisibleLengths(request, requestQBegin, qBegin, requestGroupTile, 0U, requestGroupTile);
+                    FinishWeights(tiling_.groups);
+                }
+                for (uint32_t group = 0U; group < tiling_.groups; group += requestGroupTile) {
+                    const uint32_t groupCount = GROUP_FUSED ? PagedMin(requestGroupTile, tiling_.groups - group) : 1U;
                     for (uint32_t qStart = qBegin; qStart < qEnd; qStart += qMacroTile) {
                         const uint32_t qCount = PagedMin(qMacroTile, qEnd - qStart);
                         ProcessVectorQueryMacro<CAUSAL, GROUP_FUSED>(request, requestQBegin, group, groupCount,
-                            qStart, qCount, qMicroTile, macro.start, macro.count, streamLoop);
+                            qStart, qCount, qMicroTile, macro.start, macro.count, streamLoop, macroWeights);
                     }
+                }
+                if (macroWeights) {
+                    DrainWeightReads();
                 }
             }
         }
@@ -1361,6 +1330,7 @@ private:
     TPipe *pipe_ = nullptr;
     KeyAdapter *keyAdapter_ = nullptr;
     int64_t requestFirstPosition_ = 0;
+    bool requestSingleRow_ = false;
 
     GlobalTensor<QkInputType> indexQGm_;
     GlobalTensor<float> weightsFp32Gm_;
@@ -1402,7 +1372,6 @@ private:
     LocalTensor<float> weightUb_;
     LocalTensor<bfloat16_t> weightInputBf16Ub_;
     LocalTensor<half> weightInputFp16Ub_;
-    LocalTensor<int32_t> cuSeqLensUb_;
     LocalTensor<int32_t> visibleUb_;
 #if IRS_SCORE_PIPELINE_WEIGHTED
     GM_ADDR scheduleCu_ = nullptr;
@@ -1412,9 +1381,43 @@ private:
     uint32_t outputStoreCount_ = 0U;
 };
 
-} // 命名空间 IRS_SCORE_PIPELINE_NAMESPACE
+template <typename CacheStrategy, typename MaskStrategy, typename SelectionStrategy, typename Compute>
+__aicore__ __attribute__((always_inline)) inline void RunScoreChunk(
+    GM_ADDR query, GM_ADDR weights, GM_ADDR keySummary, GM_ADDR actualKvLengths,
+    GM_ADDR blockTable, GM_ADDR cuSeqLens, GM_ADDR output, GM_ADDR selectedRegionIds,
+    GM_ADDR gbsaIdx, GM_ADDR workspace, const PagedTilingData &tiling,
+    uint64_t scratchOffset, AscendC::TPipe *pipe,
+    typename CacheStrategy::Adapter &keyAdapter, Compute &compute
+#if IRS_SCORE_PIPELINE_WEIGHTED
+    , GM_ADDR scorePlan, const ScorePartition *prepared
+#endif
+    )
+{
+    compute.Init(query, weights, actualKvLengths, output, &tiling, pipe, &keyAdapter);
+    CacheStrategy::InitAdapter(keyAdapter, keySummary, blockTable, cuSeqLens, &tiling, pipe);
+#if IRS_SCORE_PIPELINE_WEIGHTED
+    GM_ADDR planCu = (blockTable == nullptr && tiling.numRequests == 1U) ? nullptr : cuSeqLens;
+    compute.template ConfigureDeviceSchedule<MaskStrategy::CAUSAL>(planCu, actualKvLengths, scorePlan, prepared);
+#endif
+    MaskStrategy::Process(compute);
+    compute.Release();
+    keyAdapter.Release();
+#if IRS_SCORE_PIPELINE_WEIGHTED
+    GM_ADDR rowOrder = nullptr;
+    if constexpr (CacheStrategy::IS_PAGED && MaskStrategy::CAUSAL &&
+        std::is_same<SelectionStrategy, IndexerRegionScorePaged::FusedTopKStrategy>::value) {
+        if (prepared != nullptr) {
+            rowOrder = IndexerRegionScore::Block::PrepareQ1TopKRowOrder(tiling, actualKvLengths, scorePlan);
+        }
+    }
+    SelectionStrategy::Run(output, actualKvLengths, cuSeqLens, selectedRegionIds,
+                           gbsaIdx, workspace, tiling, scratchOffset, pipe, nullptr, rowOrder);
+#else
+    SelectionStrategy::Run(output, actualKvLengths, cuSeqLens, selectedRegionIds,
+                           gbsaIdx, workspace, tiling, scratchOffset, pipe);
+#endif
+}
 
-namespace IRS_SCORE_PIPELINE_NAMESPACE {
 // All launched CV participants execute every batch, including empty Q/K shards.
 // Compute/adapter Release drain L1, local events and MTE3 before selection's
 // SyncAll/Reset. The final barrier publishes IDs and returns the single pool.
@@ -1424,7 +1427,8 @@ __aicore__ inline void RunBoundedScoreBatches(
     GM_ADDR query, GM_ADDR weights, GM_ADDR keySummary, GM_ADDR actualKvLengths,
     GM_ADDR blockTable, GM_ADDR cuSeqLens, GM_ADDR selectedRegionIds, GM_ADDR gbsaIdx, GM_ADDR workspace,
 #if IRS_SCORE_PIPELINE_WEIGHTED
-    const PagedTilingData &tiling, uint64_t scratchOffset, AscendC::TPipe *pipe, GM_ADDR scorePlan)
+    const PagedTilingData &tiling, uint64_t scratchOffset, AscendC::TPipe *pipe, GM_ADDR scorePlan,
+    const ScorePartition *prepared = nullptr)
 #else
     const PagedTilingData &tiling, uint64_t scratchOffset, AscendC::TPipe *pipe)
 #endif
@@ -1440,43 +1444,32 @@ __aicore__ inline void RunBoundedScoreBatches(
         batch.batchCount = work.count;
         typename CacheStrategy::Adapter keyAdapter;
         Compute compute;
-        compute.Init(query, weights, actualKvLengths, scorePool, &batch, pipe, &keyAdapter);
-        CacheStrategy::InitAdapter(keyAdapter, keySummary, blockTable, cuSeqLens, &batch, pipe);
+        RunScoreChunk<CacheStrategy, MaskStrategy, SelectionStrategy, Compute>(
+            query, weights, keySummary, actualKvLengths, blockTable, cuSeqLens, scorePool,
+            selectedRegionIds, gbsaIdx, workspace, batch, scratchOffset, pipe, keyAdapter, compute
 #if IRS_SCORE_PIPELINE_WEIGHTED
-        GM_ADDR planCu = (blockTable == nullptr && batch.numRequests == 1U) ? nullptr : cuSeqLens;
-        compute.template ConfigureDeviceSchedule<MaskStrategy::CAUSAL>(planCu, actualKvLengths, scorePlan);
+            , scorePlan, prepared
 #endif
-        MaskStrategy::Process(compute);
-        compute.Release();
-        keyAdapter.Release();
-        SelectionStrategy::Run(scorePool, actualKvLengths, cuSeqLens, selectedRegionIds,
-                               gbsaIdx, workspace, batch, scratchOffset, pipe);
+            );
         // Selector stores wait for MTE3 completion, including private native paths.
         // All AIC/AIVs participate even when their current shard owns no rows.
         RegionScoreSyncPolicy::GlobalBarrier();
-        pipe->Reset();
-        if ASCEND_IS_AIC {
-            // DAV3510 TPipe::Init reserves and seeds M_MTE1 IDs 0/1/2 for
-            // its final Destroy. Reset clears event allocation bookkeeping,
-            // but preserves those pending hardware permits. Reserve the IDs
-            // again so the next compute uses private events 3 and above.
-            // Do not Set or Wait here: Destroy must consume the original
-            // three permits exactly once after the last batch.
-            (void)pipe->AllocEventID<HardEvent::M_MTE1>();
-            (void)pipe->AllocEventID<HardEvent::M_MTE1>();
-            (void)pipe->AllocEventID<HardEvent::M_MTE1>();
-        }
+        ResetScorePipe(pipe);
     }
 }
 
 // 策略模式在编译期绑定行为，执行器管理资源生命周期。
-template <typename CacheStrategy, typename MaskStrategy, typename SelectionStrategy, bool QUERY_RESIDENT = false>
+template <typename CacheStrategy, typename MaskStrategy, typename SelectionStrategy>
 class RegionScoreRunner final {
 public:
     __aicore__ inline void Run(GM_ADDR query, GM_ADDR weights, GM_ADDR keySummary,
         GM_ADDR actualKvLengths, GM_ADDR blockTable, GM_ADDR cuSeqLens,
         GM_ADDR output, GM_ADDR selectedRegionIds, GM_ADDR gbsaIdx, GM_ADDR workspace,
-        const PagedTilingData &tiling, uint64_t scratchOffset, AscendC::TPipe *pipe)
+        const PagedTilingData &tiling, uint64_t scratchOffset, AscendC::TPipe *pipe
+#if IRS_SCORE_PIPELINE_WEIGHTED
+        , const ScorePartition *prepared = nullptr
+#endif
+        )
     {
 #if IRS_SCORE_PIPELINE_WEIGHTED
         GM_ADDR scorePlan = workspace;
@@ -1484,82 +1477,48 @@ public:
 #endif
         if (tiling.batchTokens != 0U) {
             RunBoundedScoreBatches<CacheStrategy, MaskStrategy, SelectionStrategy,
-                KeyResidentCompute<typename CacheStrategy::Adapter, QUERY_RESIDENT, CacheStrategy::IS_PAGED>>(
+                KeyResidentCompute<typename CacheStrategy::Adapter, CacheStrategy::IS_PAGED>>(
                 query, weights, keySummary, actualKvLengths, blockTable, cuSeqLens,
 #if IRS_SCORE_PIPELINE_WEIGHTED
-                selectedRegionIds, gbsaIdx, workspace, tiling, scratchOffset, pipe, scorePlan);
+                selectedRegionIds, gbsaIdx, workspace, tiling, scratchOffset, pipe, scorePlan, prepared);
 #else
                 selectedRegionIds, gbsaIdx, workspace, tiling, scratchOffset, pipe);
 #endif
             return;
         }
         typename CacheStrategy::Adapter keyAdapter;
-        KeyResidentCompute<typename CacheStrategy::Adapter, QUERY_RESIDENT, CacheStrategy::IS_PAGED> compute;
-        compute.Init(query, weights, actualKvLengths, output, &tiling, pipe, &keyAdapter);
-        CacheStrategy::InitAdapter(keyAdapter, keySummary, blockTable, cuSeqLens, &tiling, pipe);
+        KeyResidentCompute<typename CacheStrategy::Adapter, CacheStrategy::IS_PAGED> compute;
+        RunScoreChunk<CacheStrategy, MaskStrategy, SelectionStrategy>(
+            query, weights, keySummary, actualKvLengths, blockTable, cuSeqLens, output,
+            selectedRegionIds, gbsaIdx, workspace, tiling, scratchOffset, pipe, keyAdapter, compute
 #if IRS_SCORE_PIPELINE_WEIGHTED
-        GM_ADDR planCu = (blockTable == nullptr && tiling.numRequests == 1U) ? nullptr : cuSeqLens;
-        compute.template ConfigureDeviceSchedule<MaskStrategy::CAUSAL>(planCu, actualKvLengths, scorePlan);
+            , scorePlan, prepared
 #endif
-        MaskStrategy::Process(compute);
-        compute.Release();
-        keyAdapter.Release();
-        SelectionStrategy::Run(output, actualKvLengths, cuSeqLens, selectedRegionIds,
-                               gbsaIdx, workspace, tiling, scratchOffset, pipe);
+            );
     }
 };
-} // 命名空间 IRS_SCORE_PIPELINE_NAMESPACE
 
-// 版权所有 (c) 2026 华为技术有限公司，遵循 CANN 开源软件许可协议 2.0。
-
-namespace IRS_SCORE_PIPELINE_NAMESPACE {
-template <typename CacheStrategy, typename MaskStrategy, typename SelectionStrategy>
-using D128QueryResidentRunner = RegionScoreRunner<CacheStrategy, MaskStrategy, SelectionStrategy, true>;
-} // namespace IRS_SCORE_PIPELINE_NAMESPACE
-
-// 版权所有 (c) 2026 华为技术有限公司，遵循 CANN 开源软件许可协议 2.0。
-
-namespace IRS_SCORE_PIPELINE_NAMESPACE {
-struct NoMaskStrategy {
-    static constexpr bool CAUSAL = false;
+template <bool IsCausal>
+struct ScoreMaskStrategy {
+    static constexpr bool CAUSAL = IsCausal;
     template <typename Compute>
     __aicore__ static inline void Process(Compute &compute)
     {
         // 输入布局为 [T,G,H,D]，按硬件块处理分组以保证各布局连续访问。
         if (compute.UseGroupFused()) {
             if ASCEND_IS_AIC {
-                compute.template ProcessCube<false, true>();
+                compute.template ProcessCube<CAUSAL, true>();
             } else {
-                compute.template ProcessVector<false, true>();
+                compute.template ProcessVector<CAUSAL, true>();
             }
         } else if ASCEND_IS_AIC {
-            compute.template ProcessCube<false>();
+            compute.template ProcessCube<CAUSAL>();
         } else {
-            compute.template ProcessVector<false>();
+            compute.template ProcessVector<CAUSAL>();
         }
     }
 };
-} // 命名空间 IRS_SCORE_PIPELINE_NAMESPACE
 
-// 版权所有 (c) 2026 华为技术有限公司，遵循 CANN 开源软件许可协议 2.0。
-
-namespace IRS_SCORE_PIPELINE_NAMESPACE {
-struct RightDownCausalMaskStrategy {
-    static constexpr bool CAUSAL = true;
-    template <typename Compute>
-    __aicore__ static inline void Process(Compute &compute)
-    {
-        if (compute.UseGroupFused()) {
-            if ASCEND_IS_AIC {
-                compute.template ProcessCube<true, true>();
-            } else {
-                compute.template ProcessVector<true, true>();
-            }
-        } else if ASCEND_IS_AIC {
-            compute.template ProcessCube<true>();
-        } else {
-            compute.template ProcessVector<true>();
-        }
-    }
-};
+using NoMaskStrategy = ScoreMaskStrategy<false>;
+using RightDownCausalMaskStrategy = ScoreMaskStrategy<true>;
 } // 命名空间 IRS_SCORE_PIPELINE_NAMESPACE

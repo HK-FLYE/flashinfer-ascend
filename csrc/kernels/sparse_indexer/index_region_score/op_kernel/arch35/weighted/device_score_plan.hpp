@@ -2,8 +2,11 @@
 #define IRS_WEIGHTED_DEVICE_SCORE_PLAN_HPP
 
 #include "device_work_math.hpp"
+#include "block/score_schedule.hpp"
 
 namespace IndexerRegionScoreWeighted {
+using SparseIndexer::Common::Block::WideScoreWorkTarget;
+using SparseIndexer::Common::Block::SplitWideScoreWork;
 constexpr uint32_t SCORE_PLAN_LINE_WORDS = IndexerRegionScore::SCORE_PLAN_LINE_BYTES / sizeof(uint32_t);
 
 __aicore__ inline uint64_t DeviceScorePlanBytes(uint32_t requests, uint32_t pairs,
@@ -49,16 +52,23 @@ __aicore__ inline uint32_t LocateScoreRequest(GM_ADDR cu, uint32_t requests, uin
     return left;
 }
 
+__aicore__ inline DeviceScoreEpoch ScoreEpochForSpan(const PagedTilingData &tiling, GM_ADDR cu,
+    uint32_t begin, uint32_t end)
+{
+    if (begin >= end) {
+        return {begin, end, 0U, 0U};
+    }
+    return {begin, end, LocateScoreRequest(cu, tiling.numRequests, begin),
+        PagedMin(LocateScoreRequest(cu, tiling.numRequests, end - 1U) + 1U, tiling.numRequests)};
+}
+
 __aicore__ inline DeviceScoreEpoch GetDeviceScoreEpoch(const PagedTilingData &tiling, GM_ADDR cu)
 {
-    const uint32_t qBegin = tiling.batchTokens == 0U ? 0U : tiling.batchBegin;
-    const uint32_t qEnd = tiling.batchTokens == 0U
+    const uint32_t begin = tiling.batchTokens == 0U ? 0U : tiling.batchBegin;
+    const uint32_t end = tiling.batchTokens == 0U
         ? tiling.totalTokens : tiling.batchBegin + tiling.batchCount;
-    if (qBegin >= qEnd || tiling.numRequests == 0U) {
-        return {qBegin, qEnd, 0U, 0U};
-    }
-    return {qBegin, qEnd, LocateScoreRequest(cu, tiling.numRequests, qBegin),
-            PagedMin(LocateScoreRequest(cu, tiling.numRequests, qEnd - 1U) + 1U, tiling.numRequests)};
+    return tiling.numRequests == 0U ? DeviceScoreEpoch{begin, end, 0U, 0U} :
+        ScoreEpochForSpan(tiling, cu, begin, end);
 }
 
 template <bool CAUSAL>
@@ -157,11 +167,6 @@ __aicore__ inline DeviceScoreCut ReadScoreCut(GM_ADDR plan, uint32_t id)
     return {gm.GetValue(offset), gm.GetValue(offset + 1U), gm.GetValue(offset + 2U)};
 }
 
-__aicore__ inline uint64_t ScoreTarget(uint64_t total, uint32_t pairs, uint32_t id)
-{
-    return total / pairs * id + (total % pairs) * id / pairs;
-}
-
 struct ScorePartition {
     DeviceScoreCut begin{};
     DeviceScoreCut end{};
@@ -186,9 +191,8 @@ __aicore__ inline uint32_t ScoreGridQEnd(const PagedTilingData &tiling,
 {
     const uint32_t qCount = epoch.qEnd - epoch.qBegin;
     const uint32_t qTiles = SparseIndexer::Common::CeilDiv(qCount, tiling.qTile);
-    const uint32_t shards = tiling.qShardCount;
-    const uint64_t end = static_cast<uint64_t>(shardEnd * (qTiles / shards) +
-        PagedMin(shardEnd, qTiles % shards)) * tiling.qTile;
+    const auto range = SparseIndexer::Common::Block::SplitGridScoreWork(qTiles, tiling.qShardCount, shardEnd);
+    const uint64_t end = static_cast<uint64_t>(range.first) * tiling.qTile;
     return epoch.qBegin + (end < qCount ? static_cast<uint32_t>(end) : qCount);
 }
 
@@ -213,7 +217,7 @@ __aicore__ inline DeviceWorkShape ClipScoreWork(DeviceWorkShape shape, uint32_t 
 
 __aicore__ inline uint64_t ShareScoreGridWork(uint64_t cost, uint32_t kShards)
 {
-    return cost / kShards + (cost % kShards != 0U);
+    return SparseIndexer::Common::Block::CeilScoreWork(cost, kShards);
 }
 
 __aicore__ inline uint64_t ScoreCutBoundaryCost(ScoreWorkCosts costs)
@@ -226,8 +230,8 @@ __aicore__ inline uint64_t ScoreCutBoundaryCost(ScoreWorkCosts costs)
 __aicore__ inline bool PreferScoreCuts(uint64_t total, uint64_t gridPeak, uint32_t pairs,
     ScoreWorkCosts costs, uint64_t planningCost = 0U)
 {
-    // Every participant applies the same global bound before computing cuts.
-    return gridPeak > ShareScoreGridWork(total, pairs) + ScoreCutBoundaryCost(costs) + planningCost;
+    return SparseIndexer::Common::Block::PreferBalancedScoreWork(
+        total, gridPeak, pairs, ScoreCutBoundaryCost(costs), planningCost);
 }
 
 __aicore__ inline DeviceScoreCut FindScoreCut(const DeviceWorkShape &shape,
@@ -268,8 +272,9 @@ __aicore__ __attribute__((noinline)) ScorePartition MakeSingleRequestPartition(
                          tiling.usedCubeCores, costs)) {
         return {};
     }
-    return {FindScoreCut(shape, 0U, ScoreTarget(total, tiling.usedCubeCores, pair), costs),
-            FindScoreCut(shape, 0U, ScoreTarget(total, tiling.usedCubeCores, pair + 1U), costs), true};
+    const auto range = SplitWideScoreWork(total, tiling.usedCubeCores, pair);
+    return {FindScoreCut(shape, 0U, range.first, costs),
+            FindScoreCut(shape, 0U, range.end, costs), true};
 }
 
 constexpr uint32_t SCORE_REQUEST_WORDS = 8U;
@@ -290,13 +295,15 @@ __aicore__ inline ScorePrefix operator-(ScorePrefix left, ScorePrefix right)
     return {left.work - right.work, left.handoff - right.handoff};
 }
 
-__aicore__ inline void WriteScoreCounter(GlobalTensor<uint32_t> &gm, uint64_t offset, uint64_t value)
+template <class Tensor>
+__aicore__ inline void WriteScoreCounter(Tensor &gm, uint64_t offset, uint64_t value)
 {
     gm.SetValue(offset, static_cast<uint32_t>(value));
     gm.SetValue(offset + 1U, static_cast<uint32_t>(value >> 32U));
 }
 
-__aicore__ inline uint64_t ReadScoreCounter(GlobalTensor<uint32_t> &gm, uint64_t offset)
+template <class Tensor>
+__aicore__ inline uint64_t ReadScoreCounter(Tensor &gm, uint64_t offset)
 {
     return gm.GetValue(offset) | (static_cast<uint64_t>(gm.GetValue(offset + 1U)) << 32U);
 }
@@ -396,11 +403,9 @@ public:
         WaitFlag<HardEvent::MTE2_S>(event);
         for (uint32_t pair = 0U; pair < tiling.usedCubeCores; ++pair) {
             const uint32_t offset = pair * bytes / sizeof(uint32_t);
-            const ScorePrefix next{LocalCounter(offset), LocalCounter(offset + 2U)};
-            blocks_.SetValue(offset, static_cast<uint32_t>(total_.work));
-            blocks_.SetValue(offset + 1U, static_cast<uint32_t>(total_.work >> 32U));
-            blocks_.SetValue(offset + 2U, static_cast<uint32_t>(total_.handoff));
-            blocks_.SetValue(offset + 3U, static_cast<uint32_t>(total_.handoff >> 32U));
+            const ScorePrefix next{ReadScoreCounter(blocks_, offset), ReadScoreCounter(blocks_, offset + 2U)};
+            WriteScoreCounter(blocks_, offset, total_.work);
+            WriteScoreCounter(blocks_, offset + 2U, total_.handoff);
             total_ = total_ + next;
         }
     }
@@ -412,7 +417,7 @@ public:
         }
         const uint32_t block = (request / width_) * 8U;
         const uint64_t offset = RequestOffset(request);
-        return ScorePrefix{LocalCounter(block), LocalCounter(block + 2U)} +
+        return ScorePrefix{ReadScoreCounter(blocks_, block), ReadScoreCounter(blocks_, block + 2U)} +
             ReadScorePrefix(requests_, offset + 4U);
     }
 
@@ -431,11 +436,6 @@ private:
         const uint64_t offset = static_cast<uint64_t>(request) * SCORE_REQUEST_WORDS;
         FlushScorePlanLine(requests_, offset - offset % SCORE_PLAN_LINE_WORDS);
         return offset;
-    }
-
-    __aicore__ inline uint64_t LocalCounter(uint32_t offset)
-    {
-        return blocks_.GetValue(offset) | (static_cast<uint64_t>(blocks_.GetValue(offset + 1U)) << 32U);
     }
 
     GlobalTensor<uint32_t> requests_;
@@ -527,16 +527,6 @@ private:
     ScorePrefix total_{};
 };
 
-__aicore__ inline DeviceScoreEpoch ScoreEpochForSpan(const PagedTilingData &tiling, GM_ADDR cu,
-    uint32_t begin, uint32_t end)
-{
-    if (begin >= end) {
-        return {begin, end, 0U, 0U};
-    }
-    return {begin, end, LocateScoreRequest(cu, tiling.numRequests, begin),
-        PagedMin(LocateScoreRequest(cu, tiling.numRequests, end - 1U) + 1U, tiling.numRequests)};
-}
-
 template <bool CAUSAL>
 __aicore__ __attribute__((noinline)) void WriteScorePairPlan(
     const PagedTilingData &tiling, GM_ADDR cu, GM_ADDR slot, uint32_t qBand, ScoreWorkCosts costs,
@@ -548,9 +538,9 @@ __aicore__ __attribute__((noinline)) void WriteScorePairPlan(
     uint64_t endPosition;
     uint64_t reload;
     uint64_t unused;
-    const auto begin = work.Cut(ScoreTarget(work.Total().work, tiling.usedCubeCores, pair),
+    const auto begin = work.Cut(WideScoreWorkTarget(work.Total().work, tiling.usedCubeCores, pair),
         startPosition, reload);
-    const auto end = work.Cut(ScoreTarget(work.Total().work, tiling.usedCubeCores, pair + 1U),
+    const auto end = work.Cut(WideScoreWorkTarget(work.Total().work, tiling.usedCubeCores, pair + 1U),
         endPosition, unused);
     const uint64_t candidate = endPosition > startPosition ? endPosition - startPosition + reload : 0U;
     uint64_t direct = 0U;
@@ -575,17 +565,23 @@ __aicore__ __attribute__((noinline)) void WriteScorePairPlan(
 }
 
 __aicore__ __attribute__((noinline)) static void SelectScorePlan(
-    GM_ADDR slot, uint32_t pairs, ScoreWorkCosts costs)
+    GM_ADDR slot, uint32_t pairs, ScoreWorkCosts costs, LocalTensor<int32_t> metadata)
 {
     GlobalTensor<uint32_t> plan;
     plan.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t *>(slot));
+    auto blocks = metadata.template ReinterpretCast<uint32_t>();
+    constexpr uint32_t bytes = 64U; // Includes both uint64 counters at words 6 and 8.
+    DataCopyPad(blocks, plan, {static_cast<uint16_t>(pairs), bytes,
+        IndexerRegionScore::SCORE_PLAN_LINE_BYTES - bytes, 0U, 0U}, {false, 0U, 0U, 0U});
+    const auto event = GetTPipePtr()->FetchEventID<HardEvent::MTE2_S>();
+    SetFlag<HardEvent::MTE2_S>(event);
+    WaitFlag<HardEvent::MTE2_S>(event);
     uint64_t direct = 0U;
     uint64_t candidate = 0U;
     for (uint32_t pair = 0U; pair < pairs; ++pair) {
-        const uint32_t offset = pair * SCORE_PLAN_LINE_WORDS;
-        FlushScorePlanLine(plan, offset);
-        const uint64_t pairCandidate = ReadScoreCounter(plan, offset + 6U);
-        const uint64_t pairDirect = ReadScoreCounter(plan, offset + 8U);
+        const uint32_t offset = pair * bytes / sizeof(uint32_t);
+        const uint64_t pairCandidate = ReadScoreCounter(blocks, offset + 6U);
+        const uint64_t pairDirect = ReadScoreCounter(blocks, offset + 8U);
         candidate = pairCandidate > candidate ? pairCandidate : candidate;
         direct = pairDirect > direct ? pairDirect : direct;
     }
@@ -607,6 +603,8 @@ __aicore__ inline ScorePartition ReadScorePartition(GM_ADDR slot, uint32_t pairs
         {plan.GetValue(offset + 3U), plan.GetValue(offset + 4U), plan.GetValue(offset + 5U)}, true};
 }
 
+#include "local_q1_plan.hpp"
+
 template <bool CAUSAL>
 __aicore__ inline ScorePartition PrepareScorePartition(const PagedTilingData &tiling, GM_ADDR cu,
     GM_ADDR kv, GM_ADDR workspace, uint32_t qBand, uint32_t pair, LocalTensor<int32_t> metadata)
@@ -615,6 +613,12 @@ __aicore__ inline ScorePartition PrepareScorePartition(const PagedTilingData &ti
     if (tiling.numRequests == 1U) {
         return MakeSingleRequestPartition<CAUSAL>(tiling, cu, kv, qBand, pair, costs);
     }
+    if constexpr (CAUSAL) {
+        ScorePartition local;
+        if (TryLocalQ1Partition(tiling, cu, kv, pair, costs, local)) return local;
+    }
+    ScorePartition local;
+    if (TryLocalRequestPartition<CAUSAL>(tiling, cu, kv, qBand, pair, costs, local)) return local;
     const uint32_t pairs = tiling.usedCubeCores;
     const uint32_t slots = IndexerRegionScore::ScorePlanWindowSlots(tiling.totalTokens, tiling.batchTokens, pairs);
     GM_ADDR summaries = workspace + ScoreCutSlotBytes(pairs) * slots;
@@ -653,7 +657,7 @@ __aicore__ inline ScorePartition PrepareScorePartition(const PagedTilingData &ti
         RegionScoreSyncPolicy::GlobalBarrier();
         if ASCEND_IS_AIV {
             if (GetSubBlockIdx() == 0U && pair < active) {
-                SelectScorePlan(workspace + ScoreCutSlotBytes(pairs) * pair, pairs, costs);
+                SelectScorePlan(workspace + ScoreCutSlotBytes(pairs) * pair, pairs, costs, metadata);
             }
         }
         RegionScoreSyncPolicy::GlobalBarrier();

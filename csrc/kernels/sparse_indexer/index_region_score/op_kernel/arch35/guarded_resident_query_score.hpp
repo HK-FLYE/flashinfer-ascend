@@ -4,6 +4,7 @@
 #include "resident_score_ops.hpp"
 
 #include "block/block_schedule.hpp"
+#include "block/score_schedule.hpp"
 #include "catlass/gemm/tile/tile_mmad.hpp"
 
 namespace IndexerRegionScorePaged::GuardedResidentScoreTrial {
@@ -15,8 +16,6 @@ namespace IndexerRegionScorePaged::GuardedResidentScoreTrial {
 namespace SharedDma {
 
 using Key = ScalarPagedKeyResidentBringup<false, true, false, true>;
-constexpr bool kDualDecodeReduction = true;
-
 __aicore__ inline uint32_t FullMacroEnd(const PagedTilingData &t, const Tasks::Coord &work)
 {
     uint32_t end = work.endMacro;
@@ -112,25 +111,19 @@ __aicore__ __attribute__((noinline)) inline void RunResidentCube(
     CubeStages<BalancedRows, true> stage(t, pipe);
     stage.Init(q, k, table, cu, !BalancedRows && UsePageDmaMessages(t, owner));
     Scheduler tasks(owner);
-    Tasks::Coord work;
-    while (tasks.Next(work)) {
-        VisitBand<true>(t, work, stage);
-        stage.FinishBand();
-    }
-    stage.Finish();
+    ProcessResidentBands<true, true>(t, tasks, stage);
 }
 
 template <bool BalancedRows = false>
 __aicore__ __attribute__((noinline)) inline auto RunResidentVector(
-    const PagedTilingData &t, GM_ADDR weights, GM_ADDR output, GM_ADDR key, GM_ADDR cu, GM_ADDR kv, GM_ADDR table, TPipe *pipe)
+    const PagedTilingData &t, GM_ADDR weights, GM_ADDR output, GM_ADDR key, GM_ADDR cu, GM_ADDR kv, GM_ADDR table, TPipe *pipe,
+    TopKRequestCosts *topk = nullptr)
 {
-    auto owner = Tasks::Own<!BalancedRows>(t, cu, kv, GetBlockIdx() / GetTaskRation());
+    auto owner = Tasks::Own<!BalancedRows>(t, cu, kv, GetBlockIdx() / GetTaskRation(), topk);
     if (UseSharedDma<BalancedRows>(t, owner)) {
-        if (!BalancedRows && UsePackedKeyDma(t, owner)) {
-            PackedKeyDma::RunSharedVector(t, weights, output, table, key, owner, pipe);
-            if constexpr (BalancedRows) {
-                return;
-            } else {
+        if constexpr (!BalancedRows) {
+            if (UsePackedKeyDma(t, owner)) {
+                PackedKeyDma::RunSharedVector(t, weights, output, table, key, owner, pipe);
                 return owner.uniformMacros != 0U;
             }
         }
@@ -141,22 +134,16 @@ __aicore__ __attribute__((noinline)) inline auto RunResidentVector(
             return owner.uniformMacros != 0U;
         }
     }
-    if (!BalancedRows && GetSubBlockIdx() == 1U && UsePageDmaMessages(t, owner)) {
-        ProducePageDmaMessages(t, table, owner, pipe);
-        if constexpr (BalancedRows) {
-            return;
-        } else {
+    if constexpr (!BalancedRows) {
+        if (GetSubBlockIdx() == 1U && UsePageDmaMessages(t, owner)) {
+            ProducePageDmaMessages(t, table, owner, pipe);
             return owner.uniformMacros != 0U;
         }
     }
     VectorStages<BalancedRows> stage(t, pipe);
     stage.Init(weights, output);
     Scheduler tasks(owner);
-    Tasks::Coord work;
-    while (tasks.Next(work)) {
-        VisitBand<true>(t, work, stage);
-    }
-    stage.Finish();
+    ProcessResidentBands<false, true>(t, tasks, stage);
     if constexpr (!BalancedRows) {
         return owner.uniformMacros != 0U;
     }

@@ -277,6 +277,10 @@ ge::graphStatus IndexerRegionScorePagedTiling(gert::TilingContext *context)
     auto scoreSchedule = IndexerRegionScorePaged::ScoreSchedule::Auto;
     const bool fp8CausalResident = *maskMode == 3 &&
         queryDesc->GetDataType() == ge::DT_FLOAT8_E4M3FN;
+    const bool fp8CausalQ4 = fp8CausalResident && totalTokens == 4LL * requestCount;
+    constexpr uint32_t fp8CausalQ4MaxRequests = 128U;
+    const bool residentBatch = requestCount <= IndexerRegionScore::FP8_RESIDENT_MAX_REQUESTS ||
+        (fp8CausalQ4 && requestCount <= fp8CausalQ4MaxRequests);
     const uint32_t residentMacroCols = native16 ? 256U :
         IndexerRegionScore::FP8_RESIDENT_KEY_MACRO_COLUMNS;
     // New dtype/mask routes require at least two logical K macros to reuse Q.
@@ -284,8 +288,7 @@ ge::graphStatus IndexerRegionScorePagedTiling(gert::TilingContext *context)
     const bool residentWork = fp8CausalResident ||
         static_cast<uint64_t>(*maxRegionLen) > residentMacroCols;
     if (residentWork && groups == 1 && heads == 4 && q.GetDim(3) == 256 &&
-        weightDtype == 0U && summariesPerCachePage == 16 && requestCount > 0U &&
-        requestCount <= IndexerRegionScore::FP8_RESIDENT_MAX_REQUESTS) {
+        weightDtype == 0U && summariesPerCachePage == 16 && requestCount > 0U && residentBatch) {
         constexpr uint32_t queryRows = IndexerRegionScore::FP8_RESIDENT_QUERY_TILE_ROWS;
         const uint32_t macroCols = residentMacroCols;
         const uint32_t bandTiles = IndexerRegionScore::FP8_RESIDENT_QUERY_BAND_TILES /
@@ -400,8 +403,7 @@ ge::graphStatus IndexerRegionScorePagedTiling(gert::TilingContext *context)
     }
     // T == 4B is a shape filter. The device validates request boundaries in cu_seq_lens.
     if (tilingKey == INDEXER_REGION_SCORE_TILING_KEY_PAGED_MASK3_QUERY_RESIDENT &&
-        queryDesc->GetDataType() == ge::DT_FLOAT8_E4M3FN &&
-        requestCount <= 32U && totalTokens == 4LL * requestCount &&
+        fp8CausalQ4 && requestCount <= 32U &&
         *regionSize == 8 && *topK == 512 && pageCols >= 32 && pageCols % 8 == 0 &&
         data.cacheStridePage > static_cast<uint64_t>(summariesPerCachePage) * data.proxyDim) {
         tilingKey = IndexerRegionScore::MakeTilingKey(1U, 3U, IndexerRegionScore::SpecOpt::ModelDecode);

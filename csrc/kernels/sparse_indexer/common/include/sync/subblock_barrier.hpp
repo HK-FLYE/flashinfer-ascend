@@ -35,12 +35,6 @@ struct SubblockPairBlockBarrierSyncPolicy {
         AscendC::CrossCoreSetFlag<kSyncMode, PIPE_FIX>(kCubeToVec + pingpong + kAivPairOffset);
     }
 
-    CATLASS_DEVICE static void AicFinalWait(uint32_t pingpong = 0)
-    {
-        AscendC::CrossCoreWaitFlag<kSyncMode, PIPE_FIX>(kVecToCube + pingpong);
-        AscendC::CrossCoreWaitFlag<kSyncMode, PIPE_FIX>(kVecToCube + pingpong + kAivPairOffset);
-    }
-
     CATLASS_DEVICE static void AivArriveVecReady(uint32_t pingpong = 0)
     {
         AscendC::CrossCoreSetFlag<kSyncMode, PIPE_V>(kVecToCube + pingpong);

@@ -1,4 +1,6 @@
 // Shared resident work geometry and tile traversal. Each policy keeps its own request cursor.
+namespace Scheduling = SparseIndexer::Common::Block;
+
 struct Band {
     uint32_t firstQuery;
     uint32_t endQuery;
@@ -37,25 +39,22 @@ struct Tasks {
         uint64_t prefix;
         uint64_t first;
         uint64_t end;
-#if IRS_ADAPTIVE_RESIDENT_WORK
-    };
-
-    __aicore__ static inline uint32_t Visible(const PagedTilingData &t, int64_t position)
-    {
-        if constexpr (!Causal) {
-            return t.seqK;
-        }
-#else
+#if !IRS_ADAPTIVE_RESIDENT_WORK
         uint32_t uniformMacros = 0U;
         int64_t uniformPosition = 0;
 #if IRS_QUERY_RESIDENT_GUARDED
         uint32_t maxBandRows = 0U;
         uint64_t fullMacroCount = 0U;
 #endif
+#endif
     };
 
     __aicore__ static inline uint32_t Visible(const PagedTilingData &t, int64_t position)
     {
+#if IRS_ADAPTIVE_RESIDENT_WORK
+        if constexpr (!Causal) {
+            return t.seqK;
+        }
 #endif
         if (position <= 0) {
             return 0U;
@@ -90,23 +89,20 @@ struct Tasks {
 #if IRS_ADAPTIVE_RESIDENT_WORK
             if constexpr (Mode == Residency::Key) {
                 bandRows = 2U * kQueryBand;
-            } else if (t.numRequests == 1U && end - lower > kQueryBand && t.qShardCount != 0U) {
-                const uint32_t rowsPerPairGroup = (BatchEnd(t) - t.batchBegin - 1U) / t.qShardCount + 1U;
-                bandRows = PagedMin(kPlanBandMax, PagedAlignUp(rowsPerPairGroup, kRowsPerCube));
-            }
-            int64_t firstPosition = 0;
-            if constexpr (Causal) {
-                firstPosition = static_cast<int64_t>(s.kv[s.request]) - (stop - start) + (begin - lower);
-            }
-            band = {begin, begin + PagedMin(bandRows, end - begin), firstPosition};
-#else
+            } else
+#endif
             if (t.numRequests == 1U && end - lower > kQueryBand && t.qShardCount != 0U) {
                 const uint32_t rowsPerPairGroup = (BatchEnd(t) - t.batchBegin - 1U) / t.qShardCount + 1U;
                 bandRows = PagedMin(kPlanBandMax, PagedAlignUp(rowsPerPairGroup, kRowsPerCube));
             }
-            band = {begin, begin + PagedMin(bandRows, end - begin),
-                static_cast<int64_t>(s.kv[s.request]) - (stop - start) + (begin - lower)};
+            int64_t firstPosition = 0;
+#if IRS_ADAPTIVE_RESIDENT_WORK
+            if constexpr (Causal)
 #endif
+            {
+                firstPosition = static_cast<int64_t>(s.kv[s.request]) - (stop - start) + (begin - lower);
+            }
+            band = {begin, begin + PagedMin(bandRows, end - begin), firstPosition};
             s.nextQuery = band.endQuery;
             return true;
         }
@@ -141,16 +137,171 @@ struct Tasks {
             total += static_cast<uint64_t>(MacroCount(t, band)) * MacroCost(band);
 #else
 #if IRS_QUERY_RESIDENT_GUARDED
+    struct Q4CostPrefix {
+        static constexpr uint32_t kCapacity = kQueryBand / kDecodeRows;
+        uint32_t macros[kCapacity + 1U];
+        uint32_t weight[kCapacity + 1U];
+        uint32_t regions[kCapacity + 1U];
+        uint32_t shared[kCapacity + 1U];
+        uint32_t active[kCapacity + 1U];
+
+        struct Cost { uint32_t bands, cube, vector, work; };
+        static constexpr uint32_t kQuerySetup = 1U, kReductionSetup = 1U;
+
+        // Scheduling units count macros, direct-Key surcharges and stage setup.
+        __aicore__ static inline uint32_t Work(uint32_t count, uint32_t packed, uint32_t bands)
+        {
+            return count + (count - packed) + bands * (kQuerySetup + kReductionSetup);
+        }
+
+        __aicore__ inline void Add(uint32_t request, uint32_t visible, bool aligned = false)
+        {
+            const uint32_t count = (visible + kMacroColumns - 1U) / kMacroColumns;
+            macros[request + 1U] = macros[request] + count;
+            if (aligned) {
+                weight[request + 1U] = weight[request] + 2U * Work(count, count - PagedMin(count, 2U), 1U);
+                return;
+            }
+            const uint32_t full = visible / kMacroColumns;
+            weight[request + 1U] = weight[request] + (visible == 0U ? 0U : visible + 3U * kMacroColumns);
+            regions[request + 1U] = regions[request] + visible;
+            shared[request + 1U] = shared[request] + (full > 1U ? full - 1U : 0U);
+            active[request + 1U] = active[request] + (count != 0U);
+        }
+
+        __aicore__ inline void InitUniform(uint32_t count, uint32_t visible, bool aligned = false)
+        {
+            macros[0] = weight[0] = regions[0] = shared[0] = active[0] = 0U;
+            for (uint32_t request = 0U; request < count; ++request) Add(request, visible, aligned);
+        }
+
+        __aicore__ inline uint32_t RequestAt(uint32_t requests, uint32_t macro) const
+        {
+            return Scheduling::FindScoreWorkItem(macros, requests, macro);
+        }
+
+        __aicore__ inline uint32_t Cut(uint32_t requests, uint32_t pairs, uint32_t boundary) const
+        {
+            if (boundary == pairs) return macros[requests];
+            const uint32_t target = Scheduling::ScoreWorkTarget(weight[requests], pairs, boundary);
+            const uint32_t low = Scheduling::FindScoreWorkItem(weight, requests, target);
+            if (low == requests) return macros[requests];
+            const uint32_t residual = target - weight[low];
+            const uint32_t local = residual > 3U * kMacroColumns ?
+                (residual - 3U * kMacroColumns) / kMacroColumns : 0U;
+            return macros[low] + PagedMin(local, macros[low + 1U] - macros[low] - 1U);
+        }
+
+        __aicore__ inline uint32_t CutAlignedTails(uint32_t requests, uint32_t pairs,
+            uint32_t boundary, uint32_t &request) const
+        {
+            const uint32_t target = Scheduling::ScoreWorkTarget(weight[requests], pairs, boundary);
+            request = Scheduling::FindScoreWorkItem(weight, requests, target);
+            if (request == requests) return macros[requests];
+            const uint32_t count = macros[request + 1U] - macros[request];
+            const uint32_t residual = target - weight[request];
+            // A full-macro split adds one direct load and two stage setups.
+            constexpr uint32_t splitSetup = 1U + kQuerySetup + kReductionSetup;
+            uint32_t offset = PagedMin(residual > splitSetup ? (residual - splitSetup) / 2U : 0U, count - 1U);
+            // A tail-only suffix already used direct DMA before the split.
+            if (offset != 0U && offset + 1U == count &&
+                residual < 2U * (offset + kQuerySetup + kReductionSetup)) --offset;
+            return macros[request] + offset;
+        }
+
+        __aicore__ static inline Cost AddCost(Cost a, Cost b)
+        {
+            return {a.bands + b.bands, a.cube + b.cube, a.vector + b.vector, a.work + b.work};
+        }
+
+        __aicore__ inline Cost Whole(uint32_t first, uint32_t stop) const
+        {
+            const uint32_t count = macros[stop] - macros[first];
+            const uint32_t packed = shared[stop] - shared[first];
+            const uint32_t bands = active[stop] - active[first];
+            return {bands, regions[stop] - regions[first] - packed * 256U,
+                packed * 256U, Work(count, packed, bands)};
+        }
+
+        __aicore__ inline Cost Partial(uint32_t request, uint32_t first, uint32_t stop) const
+        {
+            const uint32_t visible = regions[request + 1U] - regions[request];
+            const uint32_t begin = first - macros[request], high = stop - macros[request];
+            const uint32_t fullStop = PagedMin(high, visible / kMacroColumns);
+            const uint32_t packed = fullStop > begin + 1U ? fullStop - begin - 1U : 0U;
+            const uint32_t valid = PagedMin(high * kMacroColumns, visible) - begin * kMacroColumns;
+            const uint32_t count = high - begin;
+            return {1U, valid - packed * 256U, packed * 256U, Work(count, packed, 1U)};
+        }
+
+        __aicore__ inline Cost Interval(uint32_t requests, uint32_t first, uint32_t stop) const
+        {
+            if (first >= stop) return {};
+            const uint32_t a = RequestAt(requests, first), b = RequestAt(requests, stop - 1U);
+            if (a == b) return Partial(a, first, stop);
+            return AddCost(AddCost(Partial(a, first, macros[a + 1U]), Whole(a + 1U, b)),
+                Partial(b, macros[b], stop));
+        }
+
+        __aicore__ inline uint32_t Refine(uint32_t requests, uint32_t first,
+            uint32_t original, uint32_t stop) const
+        {
+            const auto left = Interval(requests, first, original), right = Interval(requests, original, stop);
+            uint32_t peakWork = PagedMax(left.work, right.work), peakCube = PagedMax(left.cube, right.cube);
+            uint32_t chosen = original;
+            constexpr int32_t radius = 2;
+            bool incremental = false;
+            if (original - first > radius && stop - original > radius) {
+                const uint32_t request = RequestAt(requests, original);
+                const uint32_t begin = macros[request];
+                const uint32_t fullStop = begin + (regions[request + 1U] - regions[request]) / kMacroColumns;
+                incremental = original - begin > radius && original + radius < fullStop;
+            }
+            for (int32_t shift = -radius; shift <= radius; ++shift) {
+                const int64_t point = static_cast<int64_t>(original) + shift;
+                if (shift == 0 || point < first || point > stop) continue;
+                uint32_t work, cube;
+                if (incremental) {
+                    // Both ranges retain their request segment and its direct first macro. Each
+                    // moved macro exchanges one Packed macro, leaving the combined costs unchanged.
+                    const uint32_t workDelta = static_cast<uint32_t>(shift);
+                    const uint32_t cubeDelta = workDelta * (kMacroColumns / 2U);
+                    work = PagedMax(left.work + workDelta, right.work - workDelta);
+                    cube = PagedMax(left.cube + cubeDelta, right.cube - cubeDelta);
+                } else {
+                    const auto a = Interval(requests, first, point), b = Interval(requests, point, stop);
+                    if (a.cube + b.cube > left.cube + right.cube || a.bands + b.bands > left.bands + right.bands ||
+                        a.vector + b.vector < left.vector + right.vector) continue;
+                    work = PagedMax(a.work, b.work);
+                    cube = PagedMax(a.cube, b.cube);
+                }
+                if (work <= peakWork && cube <= peakCube && (work < peakWork || cube < peakCube)) {
+                    chosen = static_cast<uint32_t>(point);
+                    peakWork = work;
+                    peakCube = cube;
+                }
+            }
+            return chosen;
+        }
+    };
+
+    __aicore__ static inline uint32_t DecodeVisible(const PagedTilingData &t, int32_t length,
+        bool shiftRegions, uint32_t regionShift)
+    {
+        const uint32_t last = length > 1 ? static_cast<uint32_t>(length - 1) : 0U;
+        const uint32_t visible = shiftRegions ? last >> regionShift : last / t.regionSize;
+        return visible < t.seqK ? visible : t.seqK;
+    }
+
     __aicore__ static inline bool TryOwnShortQ4(const PagedTilingData &t, GM_ADDR cu, GM_ADDR kv,
-        uint32_t pair, State &owner)
+        uint32_t pair, State &owner, TopKRequestCosts *topk)
     {
         constexpr uint32_t maxRequests = kQueryBand / kDecodeRows;
-        // Apply prefix indexing to bounded short streams within two Packed-density windows.
-        constexpr uint64_t maxRegions = static_cast<uint64_t>(kSlots) *
-            kMinFullMacrosPerPair * kMacroColumns;
+        // Q4 requests fit one band, so keep exact local metadata prefixes.
         if (t.numRequests == 0U || t.numRequests > maxRequests ||
-            t.totalTokens != kDecodeRows * t.numRequests || t.batchBegin != 0U ||
-            BatchEnd(t) != t.totalTokens || t.usedCubeCores == 0U || t.seqK > maxRegions ||
+            t.totalTokens != kDecodeRows * t.numRequests || t.batchBegin != 0U || t.regionSize == 0U ||
+            BatchEnd(t) != t.totalTokens || t.usedCubeCores == 0U ||
+            t.seqK > UINT32_MAX / maxRequests - 3U * kMacroColumns ||
             t.cacheStridePage <= static_cast<uint64_t>(t.summariesPerPage) * kDimension ||
             t.cacheStrideRegion != kDimension) {
             return false;
@@ -162,12 +313,16 @@ struct Tasks {
         }
         owner = State{&t, bounds, lengths, 0U, 0U, 0U, 0U, 0U};
         const int32_t firstLength = lengths[0];
-        const uint32_t firstVisible = Visible(t, static_cast<int64_t>(firstLength) - 1);
+        const bool shiftRegions = (t.regionSize & (t.regionSize - 1U)) == 0U;
+        const uint32_t regionShift = static_cast<uint32_t>(__builtin_ctz(t.regionSize));
+        const uint32_t firstVisible = DecodeVisible(t, firstLength, shiftRegions, regionShift);
         const uint32_t firstMacros = (firstVisible + kMacroColumns - 1U) / kMacroColumns;
         const uint32_t firstFull = firstVisible / kMacroColumns;
         uint64_t total = 0U;
         uint32_t uniformRequests = t.numRequests;
-        uint32_t prefixes[maxRequests + 1U];
+        Q4CostPrefix geometry;
+        bool alignedTails = firstVisible % kMacroColumns == kMacroColumns - 1U;
+        uint32_t minVisible = firstVisible, maxVisible = firstVisible;
         for (uint32_t request = 0U; request < t.numRequests; ++request) {
             if (bounds[request + 1U] != static_cast<int32_t>(kDecodeRows * (request + 1U))) {
                 return false;
@@ -183,19 +338,40 @@ struct Tasks {
                 uniformRequests = request;
                 total = static_cast<uint64_t>(firstMacros) * request;
                 owner.fullMacroCount = static_cast<uint64_t>(firstFull) * request;
-                prefixes[request] = static_cast<uint32_t>(total);
+                geometry.InitUniform(request, firstVisible, alignedTails);
             }
-            const uint32_t visible = Visible(t, static_cast<int64_t>(length) - 1);
-            total += (visible + kMacroColumns - 1U) / kMacroColumns;
+            const uint32_t visible = DecodeVisible(t, length, shiftRegions, regionShift);
+            const uint32_t macros = (visible + kMacroColumns - 1U) / kMacroColumns;
+            if (alignedTails && visible % kMacroColumns != kMacroColumns - 1U) {
+                // Materialize the original cost prefixes only when a partial
+                // geometry needs them. The preceding tail lengths are exact.
+                geometry.weight[0] = geometry.regions[0] = geometry.shared[0] = geometry.active[0] = 0U;
+                for (uint32_t i = 0U; i < request; ++i) {
+                    const uint32_t previous = geometry.macros[i + 1U] - geometry.macros[i];
+                    geometry.Add(i, previous * kMacroColumns - 1U);
+                }
+                alignedTails = false;
+            }
+            geometry.Add(request, visible, alignedTails);
+            minVisible = PagedMin(minVisible, visible);
+            maxVisible = PagedMax(maxVisible, visible);
+            if (topk != nullptr) {
+                // Uniform requests retain the original no-capture fast path.
+                for (uint32_t previous = topk->count; previous < uniformRequests; ++previous) {
+                    topk->Observe(previous, kDecodeRows * previous, kDecodeRows * (previous + 1U), firstVisible);
+                }
+                topk->Observe(request, kDecodeRows * request, kDecodeRows * (request + 1U), visible);
+            }
+            total += macros;
             owner.fullMacroCount += visible / kMacroColumns;
-            prefixes[request + 1U] = static_cast<uint32_t>(total);
         }
         if (uniformRequests == t.numRequests) {
             total = static_cast<uint64_t>(firstMacros) * t.numRequests;
             owner.fullMacroCount = static_cast<uint64_t>(firstFull) * t.numRequests;
         }
-        owner.first = total * pair / t.usedCubeCores;
-        owner.end = total * (pair + 1U) / t.usedCubeCores;
+        const auto range = Scheduling::SplitScoreWork(total, t.usedCubeCores, pair);
+        owner.first = range.first;
+        owner.end = range.end;
         owner.maxBandRows = kDecodeRows;
         if (uniformRequests == t.numRequests || total == 0U) {
             if (firstMacros != 0U && uniformRequests == t.numRequests) {
@@ -204,32 +380,56 @@ struct Tasks {
             }
             return true;
         }
+        const bool rebalance = t.groups == 1U && t.headsPerGroup == kHeadCount &&
+            t.summariesPerPage == 16U && t.usedCubeCores % 2U == 0U &&
+            maxVisible - minVisible > kMacroColumns &&
+            owner.fullMacroCount >= static_cast<uint64_t>(kMinFullMacrosPerPair) * t.usedCubeCores;
+        if (rebalance) {
+            if (alignedTails) {
+                uint32_t nextRequest;
+                owner.first = geometry.CutAlignedTails(t.numRequests, t.usedCubeCores, pair, owner.request);
+                owner.end = geometry.CutAlignedTails(t.numRequests, t.usedCubeCores, pair + 1U, nextRequest);
+                owner.prefix = geometry.macros[owner.request];
+                owner.nextQuery = kDecodeRows * owner.request;
+                return true;
+            }
+            const uint32_t group = pair / 2U * 2U;
+            const uint32_t first = geometry.Cut(t.numRequests, t.usedCubeCores, group);
+            const uint32_t stop = geometry.Cut(t.numRequests, t.usedCubeCores, group + 2U);
+            const uint32_t middle = geometry.Refine(t.numRequests, first,
+                geometry.Cut(t.numRequests, t.usedCubeCores, group + 1U), stop);
+            owner.first = pair % 2U == 0U ? first : middle;
+            owner.end = pair % 2U == 0U ? middle : stop;
+        }
         const uint32_t uniformTotal = firstMacros * uniformRequests;
         if (owner.first < uniformTotal) {
             owner.request = static_cast<uint32_t>(owner.first / firstMacros);
             owner.prefix = static_cast<uint64_t>(owner.request) * firstMacros;
         } else {
             owner.request = uniformRequests;
-            while (owner.request < t.numRequests && prefixes[owner.request + 1U] <= owner.first) {
+            while (owner.request < t.numRequests && geometry.macros[owner.request + 1U] <= owner.first) {
                 ++owner.request;
             }
-            owner.prefix = prefixes[owner.request];
+            owner.prefix = geometry.macros[owner.request];
         }
         owner.nextQuery = kDecodeRows * owner.request;
         return true;
     }
 
     template <bool DirectFast = false>
-    __aicore__ static inline State Own(const PagedTilingData &t, GM_ADDR cu, GM_ADDR kv, uint32_t pair)
+    __aicore__ static inline State Own(const PagedTilingData &t, GM_ADDR cu, GM_ADDR kv, uint32_t pair,
+        TopKRequestCosts *topk = nullptr)
     {
         if constexpr (DirectFast) {
             State shortOwner;
-            if (TryOwnShortQ4(t, cu, kv, pair, shortOwner)) {
+            if (TryOwnShortQ4(t, cu, kv, pair, shortOwner, topk)) {
                 return shortOwner;
             }
+            if (topk != nullptr) *topk = TopKRequestCosts{};
         }
 #else
-    __aicore__ static inline State Own(const PagedTilingData &t, GM_ADDR cu, GM_ADDR kv, uint32_t pair)
+    __aicore__ static inline State Own(const PagedTilingData &t, GM_ADDR cu, GM_ADDR kv, uint32_t pair,
+        TopKRequestCosts *topk = nullptr)
     {
 #endif
         State state{&t, reinterpret_cast<__gm__ const int32_t *>(cu),
@@ -263,8 +463,9 @@ struct Tasks {
                 state.fullMacroCount = static_cast<uint64_t>(req1 - req0) *
                     ((DirectFast ? visible : Visible(t, position + kDecodeRows - 1U)) / kMacroColumns);
 #endif
-                state.first = total * pair / t.usedCubeCores;
-                state.end = total * (pair + 1U) / t.usedCubeCores;
+                const auto range = Scheduling::SplitScoreWork(total, t.usedCubeCores, pair);
+                state.first = range.first;
+                state.end = range.end;
                 return state;
             }
         }
@@ -282,6 +483,7 @@ struct Tasks {
             while (NextBand(scan, band)) {
                 if constexpr (DirectFast) {
                     const uint32_t visible = Visible(t, band.firstPosition + band.endQuery - band.firstQuery - 1U);
+                    if (topk != nullptr) topk->Observe(scan.request, band.firstQuery, band.endQuery, visible);
                     total += (visible + kMacroColumns - 1U) / kMacroColumns;
                     if (!skipDensity) {
                         state.maxBandRows = PagedMax(state.maxBandRows, band.endQuery - band.firstQuery);
@@ -291,33 +493,33 @@ struct Tasks {
                     total += MacroCount(t, band);
                     state.maxBandRows = PagedMax(state.maxBandRows, band.endQuery - band.firstQuery);
                     const uint32_t visible = Visible(t, band.firstPosition + band.endQuery - band.firstQuery - 1U);
+                    if (topk != nullptr) topk->Observe(scan.request, band.firstQuery, band.endQuery, visible);
                     state.fullMacroCount += visible / kMacroColumns;
                 }
             }
         } else {
             while (NextBand(scan, band)) {
-                total += MacroCount(t, band);
+                const uint32_t visible = Visible(t, band.firstPosition + band.endQuery - band.firstQuery - 1U);
+                if (topk != nullptr) topk->Observe(scan.request, band.firstQuery, band.endQuery, visible);
+                total += (visible + kMacroColumns - 1U) / kMacroColumns;
             }
 #else
         while (NextBand(scan, band)) {
-            total += MacroCount(t, band);
+            const uint32_t visible = Visible(t, band.firstPosition + band.endQuery - band.firstQuery - 1U);
+            if (topk != nullptr) topk->Observe(scan.request, band.firstQuery, band.endQuery, visible);
+            total += (visible + kMacroColumns - 1U) / kMacroColumns;
 #endif
 #endif
         }
-        const uint32_t pairs = t.usedCubeCores;
-        state.first = total * pair / pairs;
-        state.end = total * (pair + 1U) / pairs;
+        const auto range = Scheduling::SplitScoreWork(total, t.usedCubeCores, pair);
+        state.first = range.first;
+        state.end = range.end;
         return state;
     }
 
     __aicore__ static inline bool Next(State &s, Coord &work)
     {
-#if IRS_ADAPTIVE_RESIDENT_WORK
-        Band band;
-        while (s.prefix < s.end && NextBand(s, band)) {
-            const uint32_t cost = MacroCost(band);
-            const uint64_t end = s.prefix + static_cast<uint64_t>(MacroCount(*s.tiling, band)) * cost;
-#else
+#if !IRS_ADAPTIVE_RESIDENT_WORK
         if (s.uniformMacros != 0U) {
             if (s.first >= s.end) {
                 return false;
@@ -332,8 +534,13 @@ struct Tasks {
             s.first += owned;
             return true;
         }
+#endif
         Band band;
         while (s.prefix < s.end && NextBand(s, band)) {
+#if IRS_ADAPTIVE_RESIDENT_WORK
+            const uint32_t cost = MacroCost(band);
+            const uint64_t end = s.prefix + static_cast<uint64_t>(MacroCount(*s.tiling, band)) * cost;
+#else
             const uint64_t end = s.prefix + MacroCount(*s.tiling, band);
 #endif
             const uint64_t firstOwned = s.prefix < s.first ? s.first : s.prefix;
@@ -446,32 +653,25 @@ struct Tile {
 
 #if IRS_ADAPTIVE_RESIDENT_WORK
 template <bool Causal>
+#endif
 __aicore__ inline uint32_t Extent(const PagedTilingData &t, const Band &b, uint32_t macro)
 {
+#if IRS_ADAPTIVE_RESIDENT_WORK
+    using Visibility = TaskPolicy<Residency::Query, Causal>;
+#else
+    using Visibility = Tasks;
+#endif
     const uint32_t firstKey = macro * kMacroColumns;
-    const uint32_t visible = TaskPolicy<Residency::Query, Causal>::Visible(t, b.firstPosition + b.endQuery - b.firstQuery - 1U);
+    const uint32_t visible = Visibility::Visible(t, b.firstPosition + b.endQuery - b.firstQuery - 1U);
     return PagedMin(kMacroColumns, visible - firstKey);
 }
 
+#if IRS_ADAPTIVE_RESIDENT_WORK
 template <bool Causal, class Stage>
 __aicore__ inline void VisitBand(const PagedTilingData &t, const WorkCoord &work, Stage &stage)
 {
-    stage.PrepareBand(work);
-    for (uint32_t macro = work.firstMacro; macro < work.endMacro; ++macro) {
-        const uint32_t macroBase = macro * kMacroColumns;
-        const uint32_t extent = Extent<Causal>(t, work.band, macro);
-        stage.BeginMacro(work, macro, extent);
-        for (uint32_t query = work.band.firstQuery; query < work.band.endQuery; query += kRowsPerCube) {
-            const uint32_t rows = PagedMin(kRowsPerCube, work.band.endQuery - query);
-            const uint32_t visible = TaskPolicy<Residency::Query, Causal>::Visible(t,
+    using Visibility = TaskPolicy<Residency::Query, Causal>;
 #else
-__aicore__ inline uint32_t Extent(const PagedTilingData &t, const Band &b, uint32_t macro)
-{
-    const uint32_t firstKey = macro * kMacroColumns;
-    const uint32_t visible = Tasks::Visible(t, b.firstPosition + b.endQuery - b.firstQuery - 1U);
-    return PagedMin(kMacroColumns, visible - firstKey);
-}
-
 #if IRS_QUERY_RESIDENT_GUARDED
 template <bool DirectFast = false, class Stage>
 #else
@@ -479,7 +679,10 @@ template <class Stage>
 #endif
 __aicore__ inline void VisitBand(const PagedTilingData &t, const Tasks::Coord &work, Stage &stage)
 {
+    using Visibility = Tasks;
+#endif
     stage.PrepareBand(work);
+#if !IRS_ADAPTIVE_RESIDENT_WORK
     if (work.band.endQuery - work.band.firstQuery == kDecodeRows &&
         HasCompleteDecodeMacros(t, work.band.firstPosition) && work.endMacro <= kDecodeColumns / kMacroColumns) {
         const uint32_t q = work.band.firstQuery;
@@ -495,28 +698,29 @@ __aicore__ inline void VisitBand(const PagedTilingData &t, const Tasks::Coord &w
         }
         return;
     }
+#endif
 #if IRS_QUERY_RESIDENT_GUARDED
     const uint32_t bandVisible = DirectFast ?
         Tasks::Visible(t, work.band.firstPosition + work.band.endQuery - work.band.firstQuery - 1U) : 0U;
+#endif
     for (uint32_t macro = work.firstMacro; macro < work.endMacro; ++macro) {
         const uint32_t macroBase = macro * kMacroColumns;
+#if IRS_ADAPTIVE_RESIDENT_WORK
+        const uint32_t extent = Extent<Causal>(t, work.band, macro);
+#elif IRS_QUERY_RESIDENT_GUARDED
         const uint32_t extent = DirectFast ? PagedMin(kMacroColumns, bandVisible - macroBase) :
             Extent(t, work.band, macro);
 #else
-    for (uint32_t macro = work.firstMacro; macro < work.endMacro; ++macro) {
-        const uint32_t macroBase = macro * kMacroColumns;
         const uint32_t extent = Extent(t, work.band, macro);
 #endif
         stage.BeginMacro(work, macro, extent);
         for (uint32_t query = work.band.firstQuery; query < work.band.endQuery; query += kRowsPerCube) {
             const uint32_t rows = PagedMin(kRowsPerCube, work.band.endQuery - query);
+            const uint32_t visible =
 #if IRS_QUERY_RESIDENT_GUARDED
-            const uint32_t visible = DirectFast && work.band.endQuery - work.band.firstQuery <= kRowsPerCube ?
-                bandVisible : Tasks::Visible(t,
-#else
-            const uint32_t visible = Tasks::Visible(t,
+                DirectFast && work.band.endQuery - work.band.firstQuery <= kRowsPerCube ? bandVisible :
 #endif
-#endif
+                Visibility::Visible(t,
                 work.band.firstPosition + query - work.band.firstQuery + rows - 1U);
             if (visible <= macroBase) {
                 continue;
@@ -533,12 +737,27 @@ __aicore__ inline void VisitBand(const PagedTilingData &t, const Tasks::Coord &w
 
 __aicore__ inline bool UseDualFix(const Tile &tile)
 {
+    return
 #if IRS_ADAPTIVE_RESIDENT_WORK
-    return kQkElementBytes == 1U && tile.rows == kRowsPerCube && tile.columns == kColumns;
-}
-
-#else
-    return tile.rows == kRowsPerCube && tile.columns == kColumns;
-}
-
+        kQkElementBytes == 1U &&
 #endif
+        tile.rows == kRowsPerCube && tile.columns == kColumns;
+}
+
+template <bool FinishBand, bool BandMode = false, class Scheduler, class Stage>
+__aicore__ __attribute__((always_inline)) inline void ProcessResidentBands(
+    const PagedTilingData &t, Scheduler &tasks, Stage &stage)
+{
+    typename Scheduler::Coord work;
+    while (tasks.Next(work)) {
+#if IRS_ADAPTIVE_RESIDENT_WORK || IRS_QUERY_RESIDENT_GUARDED
+        VisitBand<BandMode>(t, work, stage);
+#else
+        VisitBand(t, work, stage);
+#endif
+        if constexpr (FinishBand) {
+            stage.FinishBand();
+        }
+    }
+    stage.Finish();
+}

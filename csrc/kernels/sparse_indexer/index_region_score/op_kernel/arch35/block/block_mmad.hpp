@@ -1,12 +1,30 @@
 #ifndef INDEXER_REGION_SCORE_BLOCK_MMAD_HPP
 #define INDEXER_REGION_SCORE_BLOCK_MMAD_HPP
 
-#include "stage_registry.hpp"
 #include "query_partition.hpp"
 
 namespace IndexerRegionScorePaged {
 
 struct RegionScoreBlockMmad {
+    template <bool Dual = false>
+    __aicore__ __attribute__((always_inline)) static inline void InitFixpipe(
+        FixpipeParamsC310<CO2Layout::ROW_MAJOR> &params, uint32_t rows, uint32_t columns,
+        uint32_t sourceStride, uint32_t subBlock = 0U)
+    {
+        params.mSize = rows;
+        params.nSize = columns;
+        params.srcStride = sourceStride;
+        params.dstStride = PAGED_NR;
+        params.params.ndNum = 1U;
+        params.params.srcNdStride = 0U;
+        params.params.dstNdStride = 0U;
+        params.dualDstCtl = Dual ? 1U : 0U;
+        params.reluEn = !Dual;
+        if constexpr (!Dual) {
+            params.subBlockId = subBlock;
+        }
+    }
+
     // ExactRows is used by the H4 resident path, whose slices begin on four-row boundaries.
     template <bool ExactRows = false>
     __aicore__ inline static void PublishPartitionedCubeResult(
@@ -23,16 +41,8 @@ struct RegionScoreBlockMmad {
                 queryCount, groupCount, heads, subBlock, singleQueryOwner);
             if (part.scoreCount != 0U) {
                 FixpipeParamsC310<CO2Layout::ROW_MAJOR> fp;
-                fp.mSize = ExactRows ? part.scoreCount * heads : part.sourceRowCount;
-                fp.nSize = nAlign;
-                fp.srcStride = mAlign;
-                fp.dstStride = PAGED_NR;
-                fp.params.ndNum = 1U;
-                fp.params.srcNdStride = 0U;
-                fp.params.dstNdStride = 0U;
-                fp.dualDstCtl = 0U;
-                fp.reluEn = true;
-                fp.subBlockId = subBlock;
+                InitFixpipe(fp, ExactRows ? part.scoreCount * heads : part.sourceRowCount,
+                    nAlign, mAlign, subBlock);
                 const uint32_t sourceRowStart = ExactRows ? part.scoreStart * heads : part.sourceRowStart;
                 Fixpipe<float, float, PAGED_FIX_TO_UB_ROW_MAJOR>(mmOut,
                     cL0[resultSlot * PAGED_M_MAX * PAGED_NR + sourceRowStart * 16U], fp);
@@ -69,7 +79,6 @@ struct RegionScoreBlockMmad {
         uint32_t mAlign, uint32_t nAlign, uint32_t qCount,
         bool &singleAiv, uint32_t &firstRows, uint32_t &secondRows)
     {
-        fp.nSize = nAlign;
         const uint32_t totalRows = mAlign;
         const uint32_t queryAlignment = heads % 16U == 0U ? 1U :
                                         heads % 8U == 0U ? 2U : 4U;
@@ -80,15 +89,7 @@ struct RegionScoreBlockMmad {
                         ? PagedMin(PAGED_M_MAX / 2U, totalRows)
                         : PagedMin(qCount, alignedCapacity) * heads;
         secondRows = totalRows - firstRows;
-        fp.mSize = firstRows;
-        fp.srcStride = mAlign;
-        fp.dstStride = PAGED_NR;
-        fp.params.ndNum = 1U;
-        fp.params.srcNdStride = 0U;
-        fp.params.dstNdStride = 0U;
-        fp.dualDstCtl = 0U;
-        fp.reluEn = true;
-        fp.subBlockId = 0U;
+        InitFixpipe(fp, firstRows, nAlign, mAlign);
     }
 
     __aicore__ inline static void PublishCubeResult(
@@ -130,13 +131,5 @@ struct RegionScoreBlockMmad {
 };
 
 } // namespace IndexerRegionScorePaged
-
-
-namespace IndexerRegionScore::Block {
-template <class KeyAdapter, bool QueryResident>
-struct StageImplementation<Stage::Mmad, ComputeStagePolicy<KeyAdapter, QueryResident>> {
-    using Type = IndexerRegionScorePaged::RegionScoreBlockMmad;
-};
-} // namespace IndexerRegionScore::Block
 
 #endif

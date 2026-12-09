@@ -45,7 +45,7 @@ struct RegionScoreKeyMacroPolicy {
     }
 };
 
-template <bool CAUSAL, bool QUERY_RESIDENT>
+template <bool CAUSAL>
 struct RegionScoreRequestPolicy {
     struct WorkRange {
         uint32_t qBegin;
@@ -245,25 +245,15 @@ private:
         const uint32_t qShard = core / tiling.kShardCount;
         const uint32_t kShard = core % tiling.kShardCount;
 
-        const uint32_t qRangesPerShard = totalQRanges / tiling.qShardCount;
-        const uint32_t qExtra = totalQRanges % tiling.qShardCount;
-        const uint32_t firstQRange =
-            qShard * qRangesPerShard + PagedMin(qShard, qExtra);
-        const uint32_t localQRanges =
-            qRangesPerShard + (qShard < qExtra ? 1U : 0U);
-        const uint32_t qBegin = tiling.batchBegin + firstQRange * rangeUnit;
+        const auto qRange = SparseIndexer::Common::Block::SplitGridScoreWork(totalQRanges, tiling.qShardCount, qShard);
+        const uint32_t qBegin = tiling.batchBegin + qRange.first * rangeUnit;
         const uint32_t qEnd = tiling.batchBegin + PagedMin(
             tiling.batchTokens != 0U ? tiling.batchCount : tiling.totalTokens,
-            (firstQRange + localQRanges) * rangeUnit);
+            (qRange.first + qRange.count) * rangeUnit);
 
-        const uint32_t kRangesPerShard = totalKRanges / tiling.kShardCount;
-        const uint32_t kExtra = totalKRanges % tiling.kShardCount;
-        const uint32_t firstKRange =
-            kShard * kRangesPerShard + PagedMin(kShard, kExtra);
-        const uint32_t localKRanges =
-            kRangesPerShard + (kShard < kExtra ? 1U : 0U);
-        return {qBegin, qEnd, firstKRange * tiling.kTile,
-                PagedMin(tiling.seqK, (firstKRange + localKRanges) * tiling.kTile)};
+        const auto kRange = SparseIndexer::Common::Block::SplitGridScoreWork(totalKRanges, tiling.kShardCount, kShard);
+        return {qBegin, qEnd, kRange.first * tiling.kTile,
+                PagedMin(tiling.seqK, (kRange.first + kRange.count) * tiling.kTile)};
     }
 
     __aicore__ static inline bool AssignCausalKeyRange(
@@ -271,21 +261,16 @@ private:
     {
         const auto &tiling = state.tiling;
         const uint32_t macroCount = (visible + PAGED_K_MACRO - 1U) / PAGED_K_MACRO;
-        if constexpr (!QUERY_RESIDENT) {
-            if (macroCount == (tiling.seqK + PAGED_K_MACRO - 1U) / PAGED_K_MACRO) {
-                return kBegin < kEnd;
-            }
+        if (macroCount == (tiling.seqK + PAGED_K_MACRO - 1U) / PAGED_K_MACRO) {
+            return kBegin < kEnd;
         }
         const uint32_t physicalKShard = state.core % tiling.kShardCount;
         const uint32_t kShard = (physicalKShard + tiling.kShardCount - state.requestKCarry) % tiling.kShardCount;
-        const uint32_t macrosPerShard = macroCount / tiling.kShardCount;
-        const uint32_t extra = macroCount % tiling.kShardCount;
+        const auto range = SparseIndexer::Common::Block::SplitGridScoreWork(macroCount, tiling.kShardCount, kShard);
         // Advance the rotation even when this CV pair receives no macros.
-        state.requestKCarry = (state.requestKCarry + extra) % tiling.kShardCount;
-        const uint32_t firstMacro = kShard * macrosPerShard + PagedMin(kShard, extra);
-        const uint32_t localMacros = macrosPerShard + (kShard < extra ? 1U : 0U);
-        kBegin = firstMacro * PAGED_K_MACRO;
-        kEnd = PagedMin(tiling.seqK, (firstMacro + localMacros) * PAGED_K_MACRO);
+        state.requestKCarry = (state.requestKCarry + range.remainder) % tiling.kShardCount;
+        kBegin = range.first * PAGED_K_MACRO;
+        kEnd = PagedMin(tiling.seqK, (range.first + range.count) * PAGED_K_MACRO);
         return kBegin < kEnd;
     }
 };

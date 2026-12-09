@@ -26,15 +26,13 @@ __aicore__ inline bool IsUniformRequestGrid(const DispatchShape &t, GM_ADDR cu, 
         return false;
     }
     const uint32_t rows = t.totalTokens / t.numRequests;
-    if (rows == 0U || rows % t.qTile != 0U) {
+    // Only shard boundaries must align with whole requests.
+    if (rows == 0U || (t.totalTokens / t.qShardCount) % t.qTile != 0U) {
         return false;
     }
     // Bound the replicated scan by one metadata window. Larger request lists
     // use the shared planner's parallel metadata loading.
-    constexpr uint32_t metadataRequestWords = 2U; // One Q boundary and one KV length.
-    constexpr uint32_t maxReplicatedRequests =
-        IndexerRegionScoreWeighted::SCORE_METADATA_CHUNK / metadataRequestWords;
-    if (t.numRequests > maxReplicatedRequests) {
+    if (t.numRequests > IndexerRegionScoreWeighted::SCORE_METADATA_CHUNK) {
         return false;
     }
     const auto bounds = reinterpret_cast<__gm__ const int32_t *>(cu);
@@ -69,16 +67,68 @@ __aicore__ inline bool IsUniformRequestGrid(const DispatchShape &t, GM_ADDR cu, 
     return false;
 }
 
+
+// A validated local Q1 partition crosses one device helper boundary. Ordinary
+// entries retain their default schedule construction and template instantiation.
+template <typename Cache, typename Mask, typename Selection>
+__aicore__ __attribute__((noinline)) static void RunPreparedQ1(
+    GM_ADDR query, GM_ADDR weights, GM_ADDR key, GM_ADDR lengths, GM_ADDR table, GM_ADDR cu,
+    GM_ADDR output, GM_ADDR ids, GM_ADDR gbsa, GM_ADDR workspace, const PagedTilingData &t,
+    const IndexerRegionScoreWeighted::ScorePartition &partition, AscendC::TPipe *pipe)
+{
+    IndexerRegionScoreWeighted::RegionScoreRunner<Cache, Mask, Selection> runner;
+    runner.Run(query, weights, key, lengths, table, cu, output, ids, gbsa, workspace,
+        t, t.reservedStride0, pipe, &partition);
+}
+
+template <typename Mask, typename Selection>
+__aicore__ __attribute__((always_inline)) inline void RunPreparedQ1Paged(const ScoreArguments &args, const PagedTilingData &t,
+    const IndexerRegionScoreWeighted::ScorePartition &partition)
+{
+    if constexpr (sizeof(QkInputType) == 2U) {
+        if (t.proxyDim == 128U) {
+            const bool strided = UseStridedPagedKeyCopy(t.cacheStridePage, t.cacheStrideRegion,
+                t.summariesPerPage, 128U, t.numPhysicalPages, t.seqK);
+            if (strided) {
+                RunPreparedQ1<StridedPagedD128KeyCacheStrategy, Mask, Selection>(
+                    args.query, args.weights, args.keySummary, args.actualKvLengths, args.blockTable, args.cuSeqLens,
+                    args.output, args.selectedRegionIds, args.gbsaIdx, args.workspace, t, partition, args.pipe);
+            } else if (t.pageLoadMode == PAGE_LOAD_WITH_OFFSET) {
+                RunPreparedQ1<PartialPagedD128KeyCacheStrategy, Mask, Selection>(
+                    args.query, args.weights, args.keySummary, args.actualKvLengths, args.blockTable, args.cuSeqLens,
+                    args.output, args.selectedRegionIds, args.gbsaIdx, args.workspace, t, partition, args.pipe);
+            } else {
+                RunPreparedQ1<PagedD128KeyCacheStrategy, Mask, Selection>(
+                    args.query, args.weights, args.keySummary, args.actualKvLengths, args.blockTable, args.cuSeqLens,
+                    args.output, args.selectedRegionIds, args.gbsaIdx, args.workspace, t, partition, args.pipe);
+            }
+            return;
+        }
+    }
+    const bool strided = UseStridedPagedKeyCopy(t.cacheStridePage, t.cacheStrideRegion,
+        t.summariesPerPage, t.proxyDim, t.numPhysicalPages, t.seqK);
+    if (strided) {
+        RunPreparedQ1<StridedPagedCacheStrategy, Mask, Selection>(
+            args.query, args.weights, args.keySummary, args.actualKvLengths, args.blockTable, args.cuSeqLens,
+            args.output, args.selectedRegionIds, args.gbsaIdx, args.workspace, t, partition, args.pipe);
+    } else if (t.pageLoadMode == PAGE_LOAD_WITH_OFFSET) {
+        RunPreparedQ1<PartialPagedCacheStrategy, Mask, Selection>(
+            args.query, args.weights, args.keySummary, args.actualKvLengths, args.blockTable, args.cuSeqLens,
+            args.output, args.selectedRegionIds, args.gbsaIdx, args.workspace, t, partition, args.pipe);
+    } else {
+        RunPreparedQ1<PagedCacheStrategy, Mask, Selection>(
+            args.query, args.weights, args.keySummary, args.actualKvLengths, args.blockTable, args.cuSeqLens,
+            args.output, args.selectedRegionIds, args.gbsaIdx, args.workspace, t, partition, args.pipe);
+    }
+}
+
 template <typename CacheStrategy, typename MaskStrategy, typename SelectionStrategy>
-__aicore__ inline void RunWithStrategies(GM_ADDR query, GM_ADDR weights, GM_ADDR keySummary,
-    GM_ADDR actualKvLengths, GM_ADDR pagedKeySummary, GM_ADDR blockTable, GM_ADDR cuSeqLens,
-    GM_ADDR output, GM_ADDR selectedRegionIds, GM_ADDR gbsaIdx, GM_ADDR workspace, GM_ADDR tiling,
-    AscendC::TPipe *pipe)
+__aicore__ __attribute__((always_inline)) inline void RunWithStrategies(const ScoreArguments &args)
 {
     DispatchShape decoded{};
     PagedTilingData schedule;
     if constexpr (CacheStrategy::IS_PAGED) {
-        const auto words = reinterpret_cast<__gm__ const uint32_t *>(tiling);
+        const auto words = reinterpret_cast<__gm__ const uint32_t *>(args.tiling);
         decoded.numRequests = words[offsetof(PagedTilingData, numRequests) / sizeof(uint32_t)];
         decoded.totalTokens = words[offsetof(PagedTilingData, totalTokens) / sizeof(uint32_t)];
         decoded.qShardCount = words[offsetof(PagedTilingData, qShardCount) / sizeof(uint32_t)];
@@ -86,16 +136,16 @@ __aicore__ inline void RunWithStrategies(GM_ADDR query, GM_ADDR weights, GM_ADDR
         decoded.batchTokens = words[offsetof(PagedTilingData, batchTokens) / sizeof(uint32_t)];
     } else {
         // Continuous qTile is derived by normalization, rather than its POD qTile field.
-        GET_TILING_DATA_WITH_STRUCT(RegionScoreTilingData, data, tiling);
+        GET_TILING_DATA_WITH_STRUCT(RegionScoreTilingData, data, args.tiling);
         schedule = NormalizeContinuousTiling(data);
         decoded = {schedule.numRequests, schedule.totalTokens, schedule.qShardCount,
             schedule.qTile, schedule.batchTokens};
     }
     IndexerRegionScoreWeighted::ScoreUniformPrefix prefix{};
-    bool direct = IsUniformRequestGrid<MaskStrategy::CAUSAL>(decoded, cuSeqLens, actualKvLengths, prefix);
+    bool direct = IsUniformRequestGrid<MaskStrategy::CAUSAL>(decoded, args.cuSeqLens, args.actualKvLengths, prefix);
     if (!direct) {
         if constexpr (CacheStrategy::IS_PAGED) {
-            const auto words = reinterpret_cast<__gm__ const uint32_t *>(tiling);
+            const auto words = reinterpret_cast<__gm__ const uint32_t *>(args.tiling);
             schedule.numRequests = decoded.numRequests;
             schedule.totalTokens = decoded.totalTokens;
             schedule.qShardCount = decoded.qShardCount;
@@ -110,27 +160,50 @@ __aicore__ inline void RunWithStrategies(GM_ADDR query, GM_ADDR weights, GM_ADDR
             schedule.pageCols = words[offsetof(PagedTilingData, pageCols) / sizeof(uint32_t)];
             schedule.summariesPerPage = words[offsetof(PagedTilingData, summariesPerPage) / sizeof(uint32_t)];
         }
-        GM_ADDR planCu = (blockTable == nullptr && schedule.numRequests == 1U) ? nullptr : cuSeqLens;
+        if constexpr (CacheStrategy::IS_PAGED && MaskStrategy::CAUSAL) {
+            if (schedule.numRequests >= 2U && schedule.numRequests <= IndexerRegionScoreWeighted::LOCAL_Q1_REQUESTS &&
+                schedule.totalTokens == schedule.numRequests &&
+                (schedule.batchTokens == 0U || schedule.batchTokens >= schedule.totalTokens)) {
+                GET_TILING_DATA_WITH_STRUCT(PagedTilingData, localTiling, args.tiling);
+                IndexerRegionScoreWeighted::ScorePartition localPartition;
+                bool prepare = false;
+                const auto costs = IndexerRegionScoreWeighted::GetScoreWorkCosts(localTiling,
+                    IndexerRegionScoreWeighted::ScoreQueryBand(localTiling));
+                uint32_t pair = GetBlockIdx();
+                if ASCEND_IS_AIV {
+                    pair /= GetTaskRation();
+                }
+                if (IndexerRegionScoreWeighted::TryLocalQ1Partition(localTiling, args.cuSeqLens,
+                        args.actualKvLengths, pair, costs, localPartition, &prepare)) {
+                    if (!prepare) {
+                        RunGridWithStrategies<CacheStrategy, MaskStrategy, SelectionStrategy>(args);
+                    } else {
+                        using PreparedMask = IndexerRegionScoreWeighted::RightDownCausalMaskStrategy;
+                        RunPreparedQ1Paged<PreparedMask, SelectionStrategy>(args, localTiling, localPartition);
+                    }
+                    return;
+                }
+            }
+        }
+        GM_ADDR planCu = (args.blockTable == nullptr && schedule.numRequests == 1U) ? nullptr : args.cuSeqLens;
         direct = !IndexerRegionScoreWeighted::ShouldPrepareScorePartition<MaskStrategy::CAUSAL>(
-            schedule, planCu, actualKvLengths, IndexerRegionScoreWeighted::ScoreQueryBand(schedule), prefix);
+            schedule, planCu, args.actualKvLengths, IndexerRegionScoreWeighted::ScoreQueryBand(schedule), prefix);
     }
     if (direct) {
-        RunGridWithStrategies<CacheStrategy, MaskStrategy, SelectionStrategy>(
-            query, weights, keySummary, actualKvLengths, pagedKeySummary, blockTable,
-            cuSeqLens, output, selectedRegionIds, gbsaIdx, workspace, tiling, pipe);
+        RunGridWithStrategies<CacheStrategy, MaskStrategy, SelectionStrategy>(args);
         return;
     }
     using WeightedMask = typename std::conditional<MaskStrategy::CAUSAL,
         IndexerRegionScoreWeighted::RightDownCausalMaskStrategy,
         IndexerRegionScoreWeighted::NoMaskStrategy>::type;
     if ASCEND_IS_AIC {
-        IndexerRegionScoreWeighted::RunCubeWithStrategies<CacheStrategy, WeightedMask, SelectionStrategy>(
-            query, weights, keySummary, actualKvLengths, pagedKeySummary, blockTable,
-            cuSeqLens, output, selectedRegionIds, gbsaIdx, workspace, tiling, pipe);
+        IndexerRegionScoreWeighted::RunCoreWithStrategies<CacheStrategy, WeightedMask, SelectionStrategy, true>(
+            args.query, args.weights, args.keySummary, args.actualKvLengths, args.keySummary, args.blockTable,
+            args.cuSeqLens, args.output, args.selectedRegionIds, args.gbsaIdx, args.workspace, args.tiling, args.pipe);
     } else {
-        IndexerRegionScoreWeighted::RunVectorWithStrategies<CacheStrategy, WeightedMask, SelectionStrategy>(
-            query, weights, keySummary, actualKvLengths, pagedKeySummary, blockTable,
-            cuSeqLens, output, selectedRegionIds, gbsaIdx, workspace, tiling, pipe);
+        IndexerRegionScoreWeighted::RunCoreWithStrategies<CacheStrategy, WeightedMask, SelectionStrategy, false>(
+            args.query, args.weights, args.keySummary, args.actualKvLengths, args.keySummary, args.blockTable,
+            args.cuSeqLens, args.output, args.selectedRegionIds, args.gbsaIdx, args.workspace, args.tiling, args.pipe);
     }
 }
 } // namespace IndexerRegionScorePaged

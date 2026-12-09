@@ -7,8 +7,6 @@
 
 namespace IndexerRegionScorePaged::GuardedResidentScoreTrial::PackedKeyDma {
 
-constexpr bool kDualDecodeReduction = true;
-
 using SharedDma::FullMacroEnd;
 
 constexpr uint32_t kKeyNzRows = 128U;

@@ -20,6 +20,7 @@ KERNEL_ID = "ascendc/attention/index_region_score/catlass/Ascend950"
 _COMMON_INCLUDE = Path("csrc/kernels/sparse_indexer/common/include")
 _COMMON_HEADERS = (
     "block/block_schedule.hpp",
+    "block/score_schedule.hpp",
     "contracts/common.hpp",
     "primitive/topk_fp32.hpp",
     "sync/subblock_barrier.hpp",
